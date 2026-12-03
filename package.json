@@ -1,0 +1,142 @@
+{
+	"name": "numa-ai",
+	"version": "0.0.0",
+	"private": true,
+	"files": [
+		"dist"
+	],
+	"main": "./dist/index.js",
+	"module": "./dist/index.mjs",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"import": {
+				"types": "./dist/index.d.mts",
+				"default": "./dist/index.mjs"
+			},
+			"require": {
+				"types": "./dist/index.d.ts",
+				"default": "./dist/index.js"
+			}
+		},
+		"./openrouter": {
+			"import": {
+				"types": "./dist/llm/openrouter.d.mts",
+				"default": "./dist/llm/openrouter.mjs"
+			},
+			"require": {
+				"types": "./dist/llm/openrouter.d.ts",
+				"default": "./dist/llm/openrouter.js"
+			}
+		},
+		"./socket-io": {
+			"import": {
+				"types": "./dist/socket-io/index.d.mts",
+				"default": "./dist/socket-io/index.mjs"
+			},
+			"require": {
+				"types": "./dist/socket-io/index.d.ts",
+				"default": "./dist/socket-io/index.js"
+			}
+		},
+		"./sarvam": {
+			"import": {
+				"types": "./dist/providers/sarvam/index.d.mts",
+				"default": "./dist/providers/sarvam/index.mjs"
+			},
+			"require": {
+				"types": "./dist/providers/sarvam/index.d.ts",
+				"default": "./dist/providers/sarvam/index.js"
+			}
+		},
+		"./openai": {
+			"import": {
+				"types": "./dist/providers/openai/index.d.mts",
+				"default": "./dist/providers/openai/index.mjs"
+			},
+			"require": {
+				"types": "./dist/providers/openai/index.d.ts",
+				"default": "./dist/providers/openai/index.js"
+			}
+		},
+		"./deepgram": {
+			"import": {
+				"types": "./dist/providers/deepgram/index.d.mts",
+				"default": "./dist/providers/deepgram/index.mjs"
+			},
+			"require": {
+				"types": "./dist/providers/deepgram/index.d.ts",
+				"default": "./dist/providers/deepgram/index.js"
+			}
+		},
+		"./elevenlabs": {
+			"import": {
+				"types": "./dist/providers/elevenlabs/index.d.mts",
+				"default": "./dist/providers/elevenlabs/index.mjs"
+			},
+			"require": {
+				"types": "./dist/providers/elevenlabs/index.d.ts",
+				"default": "./dist/providers/elevenlabs/index.js"
+			}
+		},
+		"./lightning": {
+			"import": {
+				"types": "./dist/providers/lightning/index.d.mts",
+				"default": "./dist/providers/lightning/index.mjs"
+			},
+			"require": {
+				"types": "./dist/providers/lightning/index.d.ts",
+				"default": "./dist/providers/lightning/index.js"
+			}
+		},
+		"./huggingface": {
+			"import": {
+				"types": "./dist/providers/huggingface/index.d.mts",
+				"default": "./dist/providers/huggingface/index.mjs"
+			},
+			"require": {
+				"types": "./dist/providers/huggingface/index.d.ts",
+				"default": "./dist/providers/huggingface/index.js"
+			}
+		}
+	},
+	"typesVersions": {
+		"*": {
+			"openrouter": [
+				"./dist/llm/openrouter.d.ts"
+			],
+			"socket-io": [
+				"./dist/socket-io/index.d.ts"
+			],
+			"sarvam": [
+				"./dist/providers/sarvam/index.d.ts"
+			],
+			"openai": [
+				"./dist/providers/openai/index.d.ts"
+			],
+			"deepgram": [
+				"./dist/providers/deepgram/index.d.ts"
+			],
+			"elevenlabs": [
+				"./dist/providers/elevenlabs/index.d.ts"
+			],
+			"lightning": [
+				"./dist/providers/lightning/index.d.ts"
+			],
+			"huggingface": [
+				"./dist/providers/huggingface/index.d.ts"
+			]
+		}
+	},
+	"scripts": {
+		"build": "tsup",
+		"test": "jest"
+	},
+	"devDependencies": {
+		"@types/jest": "^30.0.0",
+		"jest": "^30.3.0",
+		"ts-jest": "29.4.6",
+		"tsup": "^8.5.1",
+		"typescript": "^5.9.3"
+	}
+}
