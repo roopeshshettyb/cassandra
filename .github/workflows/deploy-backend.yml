@@ -31,7 +31,12 @@ jobs:
             git checkout $BRANCH
             git reset --hard origin/$BRANCH
 
-            cd backend
+            # The backend links to packages/voice, so its dist must exist before the backend builds.
+            cd packages/voice
+            npm install
+            npm run build
+
+            cd $APP_DIR/backend
             npm install
             npm run build:stage
             npm prune --omit=dev
