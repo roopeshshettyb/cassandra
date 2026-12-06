@@ -2,7 +2,7 @@ import type { ServerEvents } from './events';
 import type { Hooks } from './hooks';
 import type { Awaitable, LlmProvider, Tool, ToolCall } from './llm';
 import type { RealtimeProvider, SttProvider, TtsProvider } from './speech';
-import type { Storage } from './storage';
+import type { Id, Storage } from './storage';
 
 type PerSession<Ctx, T> = T | ((ctx: Ctx) => Awaitable<T>);
 
@@ -60,8 +60,6 @@ export interface ModelPrice {
 	outputPerMillionTokens?: number;
 	audioInputPerMillionTokens?: number;
 	audioOutputPerMillionTokens?: number;
-	perMinute?: number;
-	perMillionCharacters?: number;
 }
 
 export interface EvalOptions {
@@ -103,13 +101,13 @@ export interface AgentConfig<Ctx = unknown> extends Hooks<Ctx> {
 
 export type InvokeInput<Ctx> = {
 	ip?: string;
-	chatId?: string;
+	chatId?: Id;
 	message: string;
 	onChunk?(text: string): void;
 } & (undefined extends Ctx ? { ctx?: Ctx } : { ctx: Ctx });
 
 export interface InvokeResult {
-	chatId: string;
+	chatId: Id;
 	reply: string;
 	toolCalls: ToolCall[];
 }
