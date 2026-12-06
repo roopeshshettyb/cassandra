@@ -41,6 +41,7 @@ test('the spec example fits AgentConfig', () => {
 // Compiled, never run: these lines fail the test run through ts-jest's typecheck.
 export function typeChecks(agent: Agent<Ctx>, anonymous: Agent<undefined>, storage: Storage<Ctx>, ctx: Ctx) {
 	agent.invoke({ ctx, message: 'hi' });
+	agent.invoke({ ctx, chatId: 42, message: 'numeric ids from storage work here too' });
 	// @ts-expect-error an agent with a ctx type needs ctx on invoke
 	agent.invoke({ message: 'hi' });
 	anonymous.invoke({ message: 'hi' });
