@@ -21,7 +21,8 @@ export interface ClientEvents {
 export interface ServerEvents {
 	auth_required: { message: string };
 	ready: { chatId: Id | null; messages: Message[]; languageCode: string | null };
-	session: { chatId: Id; sessionToken: string };
+	// Sent when the first message creates the chat. sessionToken arrives with the phase 3 token minter.
+	session: { chatId: Id; sessionToken?: string };
 	chat_history: { chats: Chat[]; currentChatId: Id | null };
 	stream_chunk: { content: string };
 	stream_end: { content: string; toolCalls: ToolCall[]; languageCode: string | null };
@@ -36,5 +37,6 @@ export interface ServerEvents {
 	voice_interrupted: undefined;
 	voice_call_ended: undefined;
 	voice_closed: undefined;
+	// The package always sends code, one of ErrorCode. code stays a string so a phase 3 auth refusal can send its own.
 	error: { message: string; code?: string };
 }
