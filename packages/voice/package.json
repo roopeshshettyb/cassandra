@@ -137,6 +137,10 @@
 		"jest": "^30.3.0",
 		"ts-jest": "29.4.6",
 		"tsup": "^8.5.1",
-		"typescript": "^5.9.3"
+		"typescript": "^5.9.3",
+		"zod": "^4.6.7"
+	},
+	"peerDependencies": {
+		"zod": "^4.0.0"
 	}
 }
