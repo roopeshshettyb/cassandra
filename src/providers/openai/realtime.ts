@@ -1,91 +1,121 @@
 import WebSocket from 'ws';
+import { OPENAI_REALTIME_DEFAULTS } from '../../constants/providers';
+import { asError, guard, toolOutput, withDefaults } from '../../shared';
 import type { ToolCall } from '../../types/llm';
-import type { SpeechToSpeechOptions, SpeechTurn } from '../../types/speech';
+import type { RealtimeProvider, SpeechToSpeechSession, SpeechTokens, SpeechTurn, SpeechUsage } from '../../types/speech';
 
-/** OpenAI Realtime's response.usage, summed over every response in a turn. */
-export interface RealtimeUsage {
-	input_tokens?: number;
-	output_tokens?: number;
-	input_token_details?: { text_tokens?: number; audio_tokens?: number; cached_tokens?: number; cached_tokens_details?: { text_tokens?: number; audio_tokens?: number } };
-	output_token_details?: { text_tokens?: number; audio_tokens?: number };
+/** USD per million tokens. Cached input, text or audio, bills at cachedInput instead of its own rate. */
+export interface RealtimePrices {
+	textInput: number;
+	textOutput: number;
+	audioInput: number;
+	audioOutput: number;
+	cachedInput: number;
 }
 
 export interface OpenaiRealtimeConfig {
 	apiKey: string;
-	url: string;
-	model: string;
-	transcribeModel: string;
+	url?: string;
+	model?: string;
+	/** For the caller's transcript: the model hears the audio itself. */
+	transcribeModel?: string;
+	voice?: string;
+	/** How long OpenAI may take to accept the session settings before the call ends with onError. */
+	setupTimeoutMs?: number;
+	/** Leave out to report usage without a cost. */
+	prices?: RealtimePrices;
 }
 
-export interface OpenaiRealtimeSession {
-	/** A client event; audio is dropped while the agent speaks, and everything waits for the session to be configured. */
-	send(event: any): void;
-	/** The caller's words when they typed instead of speaking. */
-	setUserTranscript(text: string): void;
-	/** The caller's player finished the agent's audio: listen again from a clean buffer. */
-	playbackDone(): void;
-	/** New instructions, and the transcription language with them. */
-	update(change: { instructions: string; language?: string | null }): void;
-	consumeTurn(): SpeechTurn<RealtimeUsage>;
-	close(): void;
+/** response.usage as OpenAI sends it. */
+interface RawUsage {
+	input_tokens?: number;
+	output_tokens?: number;
+	input_token_details?: { text_tokens?: number; audio_tokens?: number; cached_tokens_details?: { text_tokens?: number; audio_tokens?: number } };
+	output_token_details?: { text_tokens?: number; audio_tokens?: number };
 }
 
-const add = (a?: number, b?: number) => (a ?? 0) + (b ?? 0);
-
-function sumUsage(prev: RealtimeUsage | undefined, next: RealtimeUsage): RealtimeUsage {
-	return {
-		input_tokens: add(prev?.input_tokens, next.input_tokens),
-		output_tokens: add(prev?.output_tokens, next.output_tokens),
-		input_token_details: {
-			text_tokens: add(prev?.input_token_details?.text_tokens, next.input_token_details?.text_tokens),
-			audio_tokens: add(prev?.input_token_details?.audio_tokens, next.input_token_details?.audio_tokens),
-			cached_tokens_details: {
-				text_tokens: add(prev?.input_token_details?.cached_tokens_details?.text_tokens, next.input_token_details?.cached_tokens_details?.text_tokens),
-				audio_tokens: add(prev?.input_token_details?.cached_tokens_details?.audio_tokens, next.input_token_details?.cached_tokens_details?.audio_tokens),
-			},
-		},
-		output_token_details: {
-			text_tokens: add(prev?.output_token_details?.text_tokens, next.output_token_details?.text_tokens),
-			audio_tokens: add(prev?.output_token_details?.audio_tokens, next.output_token_details?.audio_tokens),
-		},
+export function realtimeUsage(raw: RawUsage, prices?: RealtimePrices): SpeechUsage {
+	const tokens: SpeechTokens = {
+		textIn: raw.input_token_details?.text_tokens ?? 0,
+		audioIn: raw.input_token_details?.audio_tokens ?? 0,
+		cachedTextIn: raw.input_token_details?.cached_tokens_details?.text_tokens ?? 0,
+		cachedAudioIn: raw.input_token_details?.cached_tokens_details?.audio_tokens ?? 0,
+		textOut: raw.output_token_details?.text_tokens ?? 0,
+		audioOut: raw.output_token_details?.audio_tokens ?? 0,
 	};
+	const costUsd = prices
+		? ((tokens.textIn - tokens.cachedTextIn) * prices.textInput +
+				(tokens.audioIn - tokens.cachedAudioIn) * prices.audioInput +
+				(tokens.cachedTextIn + tokens.cachedAudioIn) * prices.cachedInput +
+				tokens.textOut * prices.textOutput +
+				tokens.audioOut * prices.audioOutput) /
+			1e6
+		: undefined;
+	return { provider: 'openai', kind: 'speech-to-speech', units: (raw.input_tokens ?? 0) + (raw.output_tokens ?? 0), unit: 'token', tokens, costUsd };
 }
 
-const asError = (err: any) => (err instanceof Error ? err : new Error(err?.message ?? String(err)));
+/** OpenAI transcription takes ISO-639-1; a region or a detection word ('auto', 'multi') is left to detection. */
+export const isoLanguage = (value?: string | null) => (typeof value === 'string' && /^[a-z]{2}(-|$)/.test(value) ? value.slice(0, 2) : undefined);
 
 /**
  * OpenAI Realtime, speech in and speech out over one socket, with tools.
  * Turns are committed by server VAD but answered only when nothing is playing:
  * a caller heard while the agent speaks is dropped, not answered over the top.
  */
-export function openaiRealtime(config: OpenaiRealtimeConfig) {
+export function openaiRealtime(config: OpenaiRealtimeConfig): RealtimeProvider {
 	if (!config.apiKey) throw new Error('OpenAI Realtime needs an apiKey');
+	const c = withDefaults(OPENAI_REALTIME_DEFAULTS, config);
 	return {
-		open(options: SpeechToSpeechOptions): OpenaiRealtimeSession {
-			const ws = new WebSocket(`${config.url}?model=${encodeURIComponent(config.model)}`, { headers: { Authorization: `Bearer ${config.apiKey}` } });
-			let open = false;
+		open(options): SpeechToSpeechSession {
+			const h = guard(options);
+			const ws = new WebSocket(`${c.url}?model=${encodeURIComponent(c.model)}`, { headers: { Authorization: `Bearer ${c.apiKey}` } });
 			let configured = false;
+			let ended = false;
+			let failed = false;
 			let responding = false;
-			let pendingToolResponse = false;
 			let pending: unknown[] = [];
+			let toolRuns: Promise<void>[] = [];
+			let latest: { instructions: string; language?: string | null } | undefined;
 			let userTranscript: string | undefined;
 			let assistantText: string | undefined;
 			let toolCalls: ToolCall[] = [];
-			let usage: RealtimeUsage | undefined;
 
 			const raw = (event: unknown) => {
+				if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(event));
+			};
+			// Everything waits for the session to be configured, or it would run on OpenAI's defaults.
+			const send = (event: unknown) => {
+				if (ended) return;
+				if (configured) raw(event);
+				else pending.push(event);
+			};
+			const stop = () => {
+				ended = true;
+				pending = [];
+				clearTimeout(setupTimer);
 				try {
-					ws.send(JSON.stringify(event));
+					ws.close();
 				} catch {
-					// the socket closed under us; close tells the caller
+					// already closed
 				}
+			};
+			const fail = (error: Error) => {
+				if (ended) return;
+				failed = true;
+				h.onError?.(error);
+				stop();
+			};
+			const setupTimer = setTimeout(() => fail(new Error(`OpenAI Realtime did not accept the session within ${c.setupTimeoutMs}ms`)), c.setupTimeoutMs);
+
+			const transcription = (language?: string | null) => {
+				const code = isoLanguage(language);
+				return { model: c.transcribeModel, ...(code ? { language: code } : {}) };
 			};
 
 			const runTool = async (event: any) => {
 				const name: string | undefined = event.name;
 				const callId: string | undefined = event.call_id;
-				if (!name || !callId) return options.onWarning?.(new Error('Realtime function call without name or call_id'));
-				pendingToolResponse = true;
+				if (!name || !callId) return h.onWarning?.(new Error('Realtime function call without name or call_id'));
 				let args: Record<string, unknown> = {};
 				try {
 					args = event.arguments ? JSON.parse(event.arguments) : {};
@@ -100,38 +130,41 @@ export function openaiRealtime(config: OpenaiRealtimeConfig) {
 				}
 				const error = typeof output === 'object' && output !== null && 'error' in output ? String(output.error) : undefined;
 				toolCalls.push({ toolName: name, toolCallId: callId, input: args, output, error });
-				raw({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output: typeof output === 'string' ? output : JSON.stringify(output) } });
-				raw({ type: 'response.create' });
+				raw({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output: toolOutput(output) } });
+			};
+
+			const endTurn = () => {
+				const turn: SpeechTurn = { userTranscript, assistantText, toolCalls };
+				userTranscript = undefined;
+				assistantText = undefined;
+				toolCalls = [];
+				h.onTurn?.(turn);
 			};
 
 			const handle = async (event: any) => {
 				switch (event.type) {
 					case 'session.updated':
+						if (configured) break;
 						configured = true;
+						clearTimeout(setupTimer);
 						pending.forEach(raw);
 						pending = [];
+						h.onReady?.();
 						break;
 					case 'response.created':
 						responding = true;
 						raw({ type: 'input_audio_buffer.clear' });
 						break;
-					case 'response.done':
-						// A tool round and the final answer each end in response.done before the turn is consumed: sum them.
-						if (event.response?.usage) usage = sumUsage(usage, event.response.usage);
-						if (pendingToolResponse) {
-							pendingToolResponse = false;
-							event._skipVoiceTextEnd = true;
-						} else {
-							raw({ type: 'input_audio_buffer.clear' });
-						}
+					case 'response.output_audio.delta':
+						if (event.delta) h.onAudio(Buffer.from(event.delta, 'base64'));
 						break;
-					case 'input_audio_buffer.committed':
-						if (!responding) raw({ type: 'response.create' });
-						else if (event.item_id) raw({ type: 'conversation.item.delete', item_id: event.item_id });
+					case 'response.output_audio.done':
+						h.onAudioEnd?.();
 						break;
 					case 'response.output_text.delta':
 					case 'response.output_audio_transcript.delta':
 						assistantText = (assistantText ?? '') + (event.delta ?? '');
+						if (event.delta) h.onAssistantText?.(event.delta);
 						break;
 					case 'response.output_text.done':
 						assistantText = event.text ?? assistantText;
@@ -144,44 +177,67 @@ export function openaiRealtime(config: OpenaiRealtimeConfig) {
 						break;
 					case 'conversation.item.input_audio_transcription.completed':
 						userTranscript = event.transcript ?? userTranscript;
+						if (userTranscript) h.onUserText?.(userTranscript);
 						break;
 					case 'response.function_call_arguments.done':
-						await runTool(event);
+						// Started here, in arrival order; response.done waits for every one of them.
+						toolRuns.push(runTool(event));
 						break;
-					case 'error':
-						options.onWarning?.(new Error(event?.error?.message ?? 'Realtime error'));
+					case 'response.done': {
+						if (event.response?.usage) h.onUsage?.(realtimeUsage(event.response.usage, c.prices));
+						const runs = toolRuns;
+						toolRuns = [];
+						if (runs.length > 0) {
+							// One answer for all of this response's tool calls, not one per call.
+							await Promise.all(runs);
+							raw({ type: 'response.create' });
+						} else {
+							raw({ type: 'input_audio_buffer.clear' });
+							endTurn();
+						}
 						break;
+					}
+					case 'input_audio_buffer.committed':
+						if (!responding) raw({ type: 'response.create' });
+						else if (event.item_id) raw({ type: 'conversation.item.delete', item_id: event.item_id });
+						break;
+					case 'error': {
+						const error = new Error(event?.error?.message ?? 'Realtime error');
+						// Refused settings leave the call silent: end it rather than buffer audio forever.
+						if (!configured) fail(error);
+						else h.onWarning?.(error);
+						break;
+					}
 				}
 			};
 
 			ws.on('open', async () => {
-				open = true;
 				try {
+					const instructions = latest?.instructions ?? (await options.instructions());
 					raw({
 						type: 'session.update',
 						session: {
 							type: 'realtime',
-							model: config.model,
-							instructions: await options.instructions(),
+							model: c.model,
+							instructions,
 							tools: options.tools.map((tool) => ({ type: 'function', ...tool })),
 							tool_choice: 'auto',
 							output_modalities: ['audio'],
 							audio: {
 								input: {
 									format: { type: 'audio/pcm', rate: 24000 },
-									transcription: { model: config.transcribeModel, ...(options.language ? { language: options.language } : {}) },
+									transcription: transcription(latest ? latest.language : options.language),
 									noise_reduction: null,
 									// Turns commit on silence but never answer or interrupt by themselves: input_audio_buffer.committed decides.
 									turn_detection: { type: 'server_vad', threshold: 0.5, prefix_padding_ms: 300, silence_duration_ms: 400, idle_timeout_ms: 20000, create_response: false, interrupt_response: false },
 								},
-								output: { format: { type: 'audio/pcm', rate: 24000 }, voice: 'marin', speed: 1 },
+								output: { format: { type: 'audio/pcm', rate: 24000 }, voice: c.voice, speed: 1 },
 							},
 						},
 					});
 				} catch (err) {
-					options.onError?.(asError(err));
+					fail(asError(err));
 				}
-				options.onEvent?.({ type: 'session.client_opened' });
 			});
 			ws.on('message', async (data: WebSocket.RawData) => {
 				let event: any;
@@ -193,47 +249,40 @@ export function openaiRealtime(config: OpenaiRealtimeConfig) {
 				try {
 					await handle(event);
 				} catch (err) {
-					options.onWarning?.(asError(err));
+					h.onWarning?.(asError(err));
 				}
-				options.onEvent?.(event);
+				h.onEvent?.(event);
 			});
-			ws.on('error', (err) => options.onError?.(err));
-			ws.on('close', () => options.onClose?.());
+			ws.on('error', (err) => fail(asError(err)));
+			ws.on('close', () => {
+				// Closed by OpenAI before it ever took the settings: the caller would otherwise wait in silence.
+				if (!ended && !configured && !failed) h.onError?.(new Error('OpenAI Realtime closed before the session was ready'));
+				ended = true;
+				pending = [];
+				clearTimeout(setupTimer);
+				h.onClose?.();
+			});
 
 			return {
-				send(event) {
-					if (responding && event?.type === 'input_audio_buffer.append') return;
-					if (!open || !configured) pending.push(event);
-					else raw(event);
+				sendAudio(audio) {
+					if (responding) return;
+					send({ type: 'input_audio_buffer.append', audio: audio.toString('base64') });
 				},
-				setUserTranscript(text) {
+				sendText(text) {
 					userTranscript = text;
+					send({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
+					if (!responding) send({ type: 'response.create' });
 				},
 				playbackDone() {
 					responding = false;
-					raw({ type: 'input_audio_buffer.clear' });
+					send({ type: 'input_audio_buffer.clear' });
 				},
-				update({ instructions, language }) {
-					raw({
-						type: 'session.update',
-						session: { type: 'realtime', instructions, audio: { input: { transcription: { model: config.transcribeModel, ...(language ? { language } : {}) } } } },
-					});
+				update(change) {
+					// Before the socket opens, the opening session.update carries it; after, it waits with the rest.
+					latest = change;
+					send({ type: 'session.update', session: { type: 'realtime', instructions: change.instructions, audio: { input: { transcription: transcription(change.language) } } } });
 				},
-				consumeTurn() {
-					const turn = { userTranscript, assistantText, toolCalls, usage };
-					userTranscript = undefined;
-					assistantText = undefined;
-					toolCalls = [];
-					usage = undefined;
-					return turn;
-				},
-				close() {
-					try {
-						ws.close();
-					} catch {
-						// already closed
-					}
-				},
+				close: stop,
 			};
 		},
 	};
