@@ -1,7 +1,7 @@
 import WebSocket from 'ws';
+import { SARVAM_STT_DEFAULTS, SARVAM_TTS_DEFAULTS } from '../../constants/providers';
+import { asError, guard, priced, ttsSession, whenAborted, withDefaults } from '../../shared';
 import type { SttProvider, TtsProvider } from '../../types/speech';
-
-const asError = (err: any) => (err instanceof Error ? err : new Error(err?.message ?? String(err)));
 
 /** Sarvam speaks 'auto' or a region-qualified code; anything else is another provider's dialect. */
 const isSarvamLanguage = (value?: string | null) => typeof value === 'string' && (value === 'auto' || /^[a-z]{2}-[A-Z]{2}$/.test(value));
@@ -47,24 +47,26 @@ export function createPcmResampler(fromRate: number, toRate: number, cutoffHz: n
 
 export interface SarvamSttConfig {
 	apiKey: string;
-	url: string;
+	url?: string;
 	/** saaras:v4: only v4 accepts keyterms, which make a property's own name transcribe right. */
-	model: string;
+	model?: string;
 	/** 'auto' hears Hindi and English without being told which is coming. */
-	language: string;
+	language?: string;
 	/** 'codemix': left unset, Sarvam was measured handing back an English translation. */
-	mode: string;
-	encoding: string;
+	mode?: string;
+	encoding?: string;
 	/** Of the audio written. Sarvam takes 8k or 16k only, so it is converted on the way in. */
-	sampleRate: number;
-	sarvamSampleRate: number;
-	/** Just under the Nyquist of sarvamSampleRate, so nothing folds back into the speech. */
-	resampleCutoffHz: number;
+	sampleRate?: number;
+	sarvamSampleRate?: number;
+	/** Under the Nyquist of sarvamSampleRate, so nothing folds back into the speech. */
+	resampleCutoffHz?: number;
 	/** Pause that ends a turn. Sarvam's own 1000ms split "a room for… the twenty sixth" into two turns. */
-	silenceDurationMs: number;
+	silenceDurationMs?: number;
 	/** First wait before reopening a refused or dropped connection, doubled on each failure up to reconnectMaxMs. */
-	reconnectMs: number;
-	reconnectMaxMs: number;
+	reconnectMs?: number;
+	reconnectMaxMs?: number;
+	/** Reconnects in a row without one opening before the session gives up with onError. */
+	maxReconnects?: number;
 	/** Leave out to report usage without a cost. */
 	pricePerMinute?: number;
 }
@@ -72,93 +74,125 @@ export interface SarvamSttConfig {
 /**
  * Sarvam realtime STT. Hears "shrijit at the rate gmail dot com" as the address, not the words,
  * and does its own endpointing: the turn ends when Sarvam says speech ended.
+ * Its final transcript can come after that (measured: 120ms after vad.speech_end), so wait for it.
  */
 export function sarvamStt(config: SarvamSttConfig): SttProvider {
 	if (!config.apiKey) throw new Error('Sarvam STT needs an apiKey');
+	const c = withDefaults(SARVAM_STT_DEFAULTS, config);
 	return {
 		open(handlers, options) {
+			const h = guard(handlers);
 			const keyterms = (options?.keyterms ?? []).filter((term) => term.length > 0);
 			const query = new URLSearchParams({
-				model: config.model,
+				model: c.model,
 				// A caller's code is honoured only in Sarvam's spelling: a plain 'en' would be rejected and lose detection.
-				language_code: isSarvamLanguage(options?.language) ? String(options?.language) : config.language,
-				mode: config.mode,
-				encoding: config.encoding,
-				sample_rate: String(config.sarvamSampleRate),
-				silence_duration_ms: String(options?.utteranceEndMs ?? config.silenceDurationMs),
+				language_code: isSarvamLanguage(options?.language) ? String(options?.language) : c.language,
+				mode: c.mode,
+				encoding: c.encoding,
+				sample_rate: String(c.sarvamSampleRate),
+				silence_duration_ms: String(options?.utteranceEndMs ?? c.silenceDurationMs),
 			});
 			// A JSON array, not a comma-joined string: the endpoint is strict.
 			if (keyterms.length > 0) query.set('keyterms', JSON.stringify(keyterms));
 
-			const resample = createPcmResampler(config.sampleRate, config.sarvamSampleRate, config.resampleCutoffHz);
+			const resample = createPcmResampler(c.sampleRate, c.sarvamSampleRate, c.resampleCutoffHz);
+			let stopped = false;
 			let closed = false;
 			let bytes = 0;
 			// Anything spoken before the socket is up is held: that gap is where opening words go missing.
 			let pending: string[] = [];
 			let socket: WebSocket;
-			let retryMs = config.reconnectMs;
+			let retryMs = c.reconnectMs;
+			let failures = 0;
+			let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
 			const send = (payload: string) => {
 				if (socket.readyState === WebSocket.OPEN) socket.send(payload);
 				else pending.push(payload);
 			};
+			const stop = () => {
+				stopped = true;
+				pending = [];
+				clearTimeout(retryTimer);
+				try {
+					socket.close();
+				} catch {
+					// already gone
+				}
+			};
 
 			const connect = () => {
-				socket = new WebSocket(`${config.url}?${query.toString()}`, { headers: { 'API-SUBSCRIPTION-KEY': config.apiKey } });
+				socket = new WebSocket(`${c.url}?${query.toString()}`, { headers: { 'API-SUBSCRIPTION-KEY': c.apiKey } });
+				let openedAt: number | undefined;
+				let heardBack = false;
 				socket.on('open', () => {
-					retryMs = config.reconnectMs;
+					openedAt = Date.now();
 					for (const payload of pending) socket.send(payload);
 					pending = [];
 				});
 				// Measured: Sarvam refuses a connection opened soon after five others, and a session that kept
-				// the refused socket heard nothing for the rest of the call. So it opens again, holding the audio.
+				// the refused socket heard nothing for the rest of the call. So it opens again, holding the audio,
+				// but not forever: a key that is refused every time ends the session instead of buffering silently.
 				socket.on('close', () => {
-					if (closed) return;
-					setTimeout(() => !closed && connect(), retryMs);
-					retryMs = Math.min(retryMs * 2, config.reconnectMaxMs);
+					if (stopped) return;
+					// Only a connection that worked resets the count: one accepted and dropped at once is another refusal.
+					if (heardBack || (openedAt !== undefined && Date.now() - openedAt > c.reconnectMaxMs)) {
+						failures = 0;
+						retryMs = c.reconnectMs;
+					}
+					failures += 1;
+					if (failures > c.maxReconnects) {
+						stop();
+						h.onError?.(new Error(`Sarvam STT could not reconnect after ${c.maxReconnects} attempts`));
+						return;
+					}
+					retryTimer = setTimeout(() => !stopped && connect(), retryMs);
+					retryMs = Math.min(retryMs * 2, c.reconnectMaxMs);
 				});
 				socket.on('message', (raw: Buffer) => {
-					if (closed) return;
+					if (stopped) return;
 					let message: any;
 					try {
 						message = JSON.parse(raw.toString());
 					} catch {
 						return;
 					}
+					if (message?.event === 'error') {
+						const error = new Error(`${message?.message ?? 'Sarvam STT error'} (${message?.code})`);
+						// A refused key is refused on every reconnect too: end the session once instead of looping.
+						if (/subscription_key|unauthori[sz]ed|forbidden/i.test(String(message?.code))) {
+							stop();
+							h.onError?.(error);
+						} else h.onError?.(error);
+						return;
+					}
+					heardBack = true;
 					const text = typeof message?.text === 'string' ? message.text.trim() : '';
-					if (message?.event === 'transcript.partial' && text) handlers.onTranscript(text, false);
-					else if (message?.event === 'transcript.final' && text) handlers.onTranscript(text, true);
-					else if (message?.event === 'vad.speech_start') handlers.onSpeechStart?.();
-					else if (message?.event === 'vad.speech_end') handlers.onEndOfSpeech();
-					else if (message?.event === 'error') handlers.onError?.(new Error(`${message?.message ?? 'Sarvam STT error'} (${message?.code})`));
+					if (message?.event === 'transcript.partial' && text) h.onTranscript(text, false);
+					else if (message?.event === 'transcript.final' && text) h.onTranscript(text, true);
+					else if (message?.event === 'vad.speech_start') h.onSpeechStart?.();
+					else if (message?.event === 'vad.speech_end') h.onEndOfSpeech();
 				});
-				socket.on('error', (err) => !closed && handlers.onError?.(asError(err)));
+				socket.on('error', (err) => !stopped && h.onError?.(asError(err)));
 			};
 			connect();
 
 			return {
 				write(audio) {
-					if (closed) return;
+					if (stopped) return;
 					bytes += audio.byteLength;
 					const converted = resample(audio);
 					if (converted.length > 0) send(JSON.stringify({ event: 'audio_input', audio: converted.toString('base64') }));
 				},
 				end() {
-					if (!closed) send(JSON.stringify({ event: 'audio_end' }));
+					if (!stopped) send(JSON.stringify({ event: 'audio_end' }));
 				},
 				close() {
 					if (closed) return;
 					closed = true;
-					pending = [];
-					try {
-						socket.close();
-					} catch {
-						// already gone
-					}
-					const seconds = bytes / (config.sampleRate * 2);
-					if (seconds > 0) {
-						handlers.onUsage?.({ provider: 'sarvam', kind: 'stt', units: seconds, unit: 'second', costUsd: config.pricePerMinute === undefined ? undefined : (seconds / 60) * config.pricePerMinute });
-					}
+					stop();
+					const seconds = bytes / (c.sampleRate * 2);
+					if (seconds > 0) h.onUsage?.({ provider: 'sarvam', kind: 'stt', units: seconds, unit: 'second', costUsd: priced(seconds / 60, c.pricePerMinute) });
 				},
 			};
 		},
@@ -182,18 +216,18 @@ const SARVAM_LANGUAGES: Record<string, string> = {
 
 export interface SarvamTtsConfig {
 	apiKey: string;
-	url: string;
-	model: string;
-	speaker: string;
-	pace: number;
-	speechSampleRate: number;
-	outputCodec: string;
+	url?: string;
+	model?: string;
+	speaker?: string;
+	pace?: number;
+	speechSampleRate?: number;
+	outputCodec?: string;
 	/** Used when the chat has no language yet, as on the greeting. */
-	defaultLanguage: string;
+	defaultLanguage?: string;
 	/** How long to wait for the first audio before asking once more. */
-	responseTimeoutMs: number;
+	responseTimeoutMs?: number;
 	/** Pause before that second ask: Sarvam refuses connections opened in quick succession. */
-	retryDelayMs: number;
+	retryDelayMs?: number;
 	/** Leave out to report usage without a cost. */
 	pricePerMillionCharacters?: number;
 }
@@ -203,27 +237,29 @@ const NO_AUDIO = 'Sarvam TTS sent no audio in time';
 /**
  * Bulbul over Sarvam's streaming socket: first audio in ~0.2s on an open connection, against 1.5–1.9s for REST.
  * One connection per session (per call): a connection per sentence hit "Rate limit exceeded" within minutes,
- * because Sarvam counts how fast connections open, not how many are open.
+ * because Sarvam counts how fast connections open, not how many are open. So close() opens nothing more.
  */
 export function sarvamTts(config: SarvamTtsConfig): TtsProvider {
 	if (!config.apiKey) throw new Error('Sarvam TTS needs an apiKey');
+	const c = withDefaults(SARVAM_TTS_DEFAULTS, config);
 	return {
 		open(handlers) {
+			let closed = false;
 			let ws: WebSocket | null = null;
 			let wsLanguage: string | null = null;
 			// A connection speaks one utterance at a time: its audio carries no request id.
-			let queue: Promise<void> = Promise.resolve();
+			let queue: Promise<unknown> = Promise.resolve();
 
 			const configure = (socket: WebSocket, language: string) => {
 				socket.send(JSON.stringify({
 					type: 'config',
 					data: {
-						model: config.model,
+						model: c.model,
 						language_code: language,
-						speaker: config.speaker,
-						pace: config.pace,
-						speech_sample_rate: String(config.speechSampleRate),
-						output_audio_codec: config.outputCodec,
+						speaker: c.speaker,
+						pace: c.pace,
+						speech_sample_rate: String(c.speechSampleRate),
+						output_audio_codec: c.outputCodec,
 					},
 				}));
 				wsLanguage = language;
@@ -232,9 +268,10 @@ export function sarvamTts(config: SarvamTtsConfig): TtsProvider {
 
 			/** The connection, opened or switched to this language as needed. */
 			const connect = (language: string): Promise<WebSocket> => {
+				if (closed) return Promise.reject(new Error('Sarvam TTS session is closed'));
 				if (ws?.readyState === WebSocket.OPEN) return Promise.resolve(wsLanguage === language ? ws : configure(ws, language));
-				const socket = new WebSocket(`${config.url}?model=${encodeURIComponent(config.model)}&send_completion_event=true`, {
-					headers: { 'Api-Subscription-Key': config.apiKey },
+				const socket = new WebSocket(`${c.url}?model=${encodeURIComponent(c.model)}&send_completion_event=true`, {
+					headers: { 'Api-Subscription-Key': c.apiKey },
 				});
 				ws = socket;
 				// Sarvam closes a connection idle for a minute; the next utterance opens another.
@@ -247,7 +284,11 @@ export function sarvamTts(config: SarvamTtsConfig): TtsProvider {
 				});
 			};
 
-			const say = async (text: string, language: string, onAudio: (chunk: Buffer) => void) => {
+			/**
+			 * One utterance on the connection. Once aborted, its audio is dropped but the utterance runs to
+			 * Sarvam's final event, so none of it leaks into the next one and the connection is kept.
+			 */
+			const say = async (text: string, language: string, onAudio: (chunk: Buffer) => void, signal: AbortSignal) => {
 				let sentAudio = false;
 				const attempt = () => new Promise<void>((resolve, reject) => {
 					let socket: WebSocket | null = null;
@@ -263,9 +304,14 @@ export function sarvamTts(config: SarvamTtsConfig): TtsProvider {
 						(socket ?? ws)?.terminate();
 						finish(err);
 					};
-					const timer = setTimeout(() => fail(new Error(NO_AUDIO)), config.responseTimeoutMs);
+					const timer = setTimeout(() => fail(new Error(NO_AUDIO)), c.responseTimeoutMs);
 					const onMessage = (raw: WebSocket.RawData) => {
-						const msg = JSON.parse(raw.toString());
+						let msg: any;
+						try {
+							msg = JSON.parse(raw.toString());
+						} catch {
+							return;
+						}
 						if (msg.type === 'audio') {
 							clearTimeout(timer);
 							sentAudio = true;
@@ -277,7 +323,7 @@ export function sarvamTts(config: SarvamTtsConfig): TtsProvider {
 						}
 					};
 					// Closed without its final event: keep what was spoken, or let it be asked again.
-					const onClose = () => finish(sentAudio ? undefined : new Error(NO_AUDIO));
+					const onClose = () => finish(sentAudio || closed ? undefined : new Error(NO_AUDIO));
 					connect(language).then((opened) => {
 						socket = opened;
 						socket.on('message', onMessage);
@@ -289,25 +335,36 @@ export function sarvamTts(config: SarvamTtsConfig): TtsProvider {
 				try {
 					await attempt();
 				} catch (err) {
-					// Nothing has reached the caller when no audio came, so it is safe to ask once more.
-					if (sentAudio) throw err;
-					await new Promise((r) => setTimeout(r, config.retryDelayMs));
+					// Nothing has reached the caller when no audio came, so it is safe to ask once more; not after close or abort.
+					if (sentAudio || closed || signal.aborted) throw err;
+					await new Promise((r) => setTimeout(r, c.retryDelayMs));
+					if (closed || signal.aborted) return;
 					await attempt();
 				}
 			};
 
-			return {
-				async speak(text, { language, onAudio }) {
-					const code = (language && SARVAM_LANGUAGES[language]) || config.defaultLanguage;
-					const spoken = queue.then(() => say(text, code, onAudio));
+			return ttsSession(
+				'sarvam',
+				c.pricePerMillionCharacters,
+				handlers,
+				async (text, language, onAudio, signal) => {
+					const code = (language && SARVAM_LANGUAGES[language]) || c.defaultLanguage;
+					let started = false;
+					const spoken = queue.then(() => {
+						if (signal.aborted || closed) return;
+						started = true;
+						return say(text, code, onAudio, signal);
+					});
 					queue = spoken.catch(() => undefined);
-					await spoken;
-					handlers?.onUsage?.({ provider: 'sarvam', kind: 'tts', units: text.length, unit: 'character', costUsd: config.pricePerMillionCharacters === undefined ? undefined : (text.length / 1e6) * config.pricePerMillionCharacters });
+					// An abort answers at once; the utterance itself finishes behind it, silently.
+					await Promise.race([spoken, whenAborted(signal)]);
+					return started;
 				},
-				close() {
+				() => {
+					closed = true;
 					ws?.close();
 				},
-			};
+			);
 		},
 	};
 }

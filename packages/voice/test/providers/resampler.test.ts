@@ -8,8 +8,8 @@ const tone = (seconds: number) => {
 
 test('24k audio comes out at 16k, the same whether sent whole or in 100ms chunks', () => {
 	const input = tone(1);
-	const whole = createPcmResampler(24000, 16000, 7600)(input);
-	const chunked = createPcmResampler(24000, 16000, 7600);
+	const whole = createPcmResampler(24000, 16000, 7000)(input);
+	const chunked = createPcmResampler(24000, 16000, 7000);
 	const parts: Buffer[] = [];
 	for (let i = 0; i < input.length; i += 4800) parts.push(chunked(input.subarray(i, i + 4800)));
 
