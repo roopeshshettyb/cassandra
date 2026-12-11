@@ -1,4 +1,5 @@
-import { TURN_DEFAULTS } from '../../src/constants/voice';
+import { SENTENCE_TERMINATORS, TURN_DEFAULTS } from '../../src/constants/voice';
+import { sentenceBoundary, splitSentences } from '../../src/voice/speaker';
 import { NOTHING_HEARD, deadline, hear, isNoise, looksFinished, type HeardEvent } from '../../src/voice/turn-taking';
 
 // The reservation line's turn-taking as timed scripts, with no sockets and no timers: every deadline that falls before
@@ -81,4 +82,14 @@ test.each([
 	['two', false],
 ])('isNoise(%j) is %s', (text, noise) => {
 	expect(isNoise(text, TURN_DEFAULTS.noiseWords)).toBe(noise);
+});
+
+test.each<[string, string[], string]>([
+	['Sure. Your room is booked! ', ['Sure.', 'Your room is booked!'], ''],
+	['It costs ₹3.5 lakh. And', ['It costs ₹3.5 lakh.'], 'And'],
+	['ठीक है।आपका कमरा', ['ठीक है।'], 'आपका कमरा'],
+	// Tool rounds join with no space, so these are spoken whole, as today.
+	['Let me check.Your room', [], 'Let me check.Your room'],
+])('splitSentences(%j)', (buffer, parts, rest) => {
+	expect(splitSentences(buffer, sentenceBoundary(SENTENCE_TERMINATORS))).toEqual({ parts, rest });
 });
