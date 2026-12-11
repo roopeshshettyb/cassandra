@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'crypto';
 import { Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -72,16 +73,17 @@ export class PhoneGateway implements OnApplicationBootstrap, OnApplicationShutdo
       this.logger.warn('HTTP server unavailable — phone voice bridge disabled');
       return;
     }
-    // Diagnostic-only, path-agnostic: the `ws` path option below silently drops any
-    // upgrade whose pathname doesn't match — this passive listener logs every upgrade
-    // attempt regardless, so a path/casing mismatch from the caller (e.g. Exotel) is
-    // visible instead of vanishing with zero trace.
-    server.on('upgrade', (req: any) => {
-      this.logger.log(`Upgrade request received: ${req?.url} remoteAddr=${req?.socket?.remoteAddress}`);
+    // noServer: a ws server bound to the HTTP server answers 400 to every upgrade off its
+    // path, which would kill socket.io's websocket upgrades on the same server. Only our
+    // path is taken here; everything else is left to socket.io.
+    this.wss = new WebSocketServer({ noServer: true });
+    server.on('upgrade', (req: any, socket: any, head: Buffer) => {
+      const pathname = String(req?.url ?? '').split('?')[0];
+      if (pathname !== config.WS_PATH) return;
+      // Never log req.url: it carries the secret (?token=…).
+      this.logger.log(`Phone upgrade request: remoteAddr=${req?.socket?.remoteAddress}`);
+      this.wss!.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws, req));
     });
-    // ws matches on pathname only, so the applet URL may carry query params (?token=…&sample-rate=…).
-    this.wss = new WebSocketServer({ server, path: config.WS_PATH });
-    this.wss.on('connection', (ws: WebSocket, req: any) => this.onConnection(ws, req));
     this.logger.log(`Phone voice bridge listening on ${config.WS_PATH}`);
   }
 
@@ -93,11 +95,10 @@ export class PhoneGateway implements OnApplicationBootstrap, OnApplicationShutdo
     const config = this.phoneConfig;
     const url = req?.url ?? '';
     const token = new URL(url, 'http://localhost').searchParams.get('token');
-    if (token !== config.WS_SECRET) {
-      // Diagnostic-only: lengths/prefixes, never the full secret, so a mismatch (bad
-      // URL-encoding, truncation, stale copy-paste) is visible without leaking WS_SECRET.
+    if (!this.tokenMatches(token)) {
+      // Lengths only, never any part of either token, so a truncated or badly encoded URL is visible without leaking it.
       this.logger.warn(
-        `Rejected phone connection: token mismatch. path=${url.split('?')[0]} received="${(token ?? '').slice(0, 6)}…" (len ${token?.length ?? 0}) expected len ${config.WS_SECRET?.length ?? 0} remoteAddr=${req?.socket?.remoteAddress}`,
+        `Rejected phone connection: token mismatch (received len ${token?.length ?? 0}, expected len ${config.WS_SECRET?.length ?? 0}) remoteAddr=${req?.socket?.remoteAddress}`,
       );
       ws.close(1008);
       return;
@@ -131,6 +132,17 @@ export class PhoneGateway implements OnApplicationBootstrap, OnApplicationShutdo
       this.logger.warn(`Phone WebSocket error: ${err?.message ?? err}`);
       this.endCall(state);
     });
+  }
+
+  private tokenMatches(token: string | null): boolean {
+    const expected = Buffer.from(this.phoneConfig.WS_SECRET ?? '');
+    const received = Buffer.from(token ?? '');
+    return expected.length > 0 && received.length === expected.length && timingSafeEqual(received, expected);
+  }
+
+  /** The caller hung up (endCall cleared callSid) while onStart was awaiting. */
+  private callEnded(state: PhoneCallState): boolean {
+    return !state.callSid || state.ws.readyState !== WebSocket.OPEN;
   }
 
   private async onFrame(state: PhoneCallState, frame: any) {
@@ -169,28 +181,31 @@ export class PhoneGateway implements OnApplicationBootstrap, OnApplicationShutdo
       return;
     }
 
+    if (this.callEnded(state)) return;
+
     let bookingId: number | null = null;
     let booking: any = null;
     let hotel: any = null;
-    let chat: any;
-    if (account.role === AccountRole.GUEST) {
-      const active = await this.bookingsService.findActiveForGuest(account);
-      if (active.data) {
-        // Re-fetch with hotel include + ownership check, same shape authenticateAndInit builds.
-        const full = await this.bookingsService.findByIdForAccount(active.data.id, account);
-        booking = full?.data ?? null;
-        bookingId = booking ? booking.id : null;
-        hotel = booking?.hotel ?? null;
-      }
+    // findAccountByPhone only returns guests.
+    const active = await this.bookingsService.findActiveForGuest(account);
+    if (active.data) {
+      // Re-fetch with hotel include + ownership check, same shape authenticateAndInit builds.
+      const full = await this.bookingsService.findByIdForAccount(active.data.id, account);
+      booking = full?.data ?? null;
+      bookingId = booking ? booking.id : null;
+      hotel = booking?.hotel ?? null;
     }
-    chat = bookingId
+    const chat = bookingId
       ? await this.chatService.findOrCreateForBooking(bookingId, account)
       : await this.chatService.findOrCreateGeneralForAccount(account);
+    // Hung up during the lookups: don't open a paid voice session nobody will close.
+    if (this.callEnded(state)) return;
 
+    const sessionId = state.callSid;
     const session: ChatSession = { account, bookingId, chatId: chat.id, hotel, booking, languageCode: chat.languageCode ?? null };
     state.session = session;
     state.shim = {
-      id: state.callSid,
+      id: sessionId,
       session,
       emit: (event: string, payload?: any) => this.onPipelineEmit(state, event, payload),
     };
@@ -202,17 +217,15 @@ export class PhoneGateway implements OnApplicationBootstrap, OnApplicationShutdo
     };
 
     if (this.isGpt()) {
-      await this.voiceRealtimeService.createSession(state.callSid, toolContext, {
+      await this.voiceRealtimeService.createSession(sessionId, toolContext, {
         ...handlers,
         onServerEvent: (event: any) => {
           this.watchRealtimeEvent(state, event);
           this.voiceGateway.handleRealtimeEvent(state.shim, event);
         },
       });
-      const greeting = config.GREETING_INSTRUCTIONS.replace('{APP_NAME}', this.constantsService.public.APP_NAME);
-      this.voiceRealtimeService.sendClientEvent(state.callSid, { type: 'response.create', response: { instructions: greeting } });
     } else {
-      await this.deepgramVoiceAgentService.createSession(state.callSid, toolContext, {
+      await this.deepgramVoiceAgentService.createSession(sessionId, toolContext, {
         ...handlers,
         onServerEvent: (event: any) => {
           this.watchDeepgramEvent(state, event);
@@ -220,14 +233,31 @@ export class PhoneGateway implements OnApplicationBootstrap, OnApplicationShutdo
         },
       });
     }
-    this.logger.log(`Phone call started: ${state.callSid} → account ${account.id} (${account.role})${bookingId ? `, booking ${bookingId}` : ''}`);
+    // Hung up while the session was opening: endCall may have run before it existed, so close it here.
+    if (this.callEnded(state)) {
+      if (this.isGpt()) this.voiceRealtimeService.closeSession(sessionId);
+      else this.deepgramVoiceAgentService.closeSession(sessionId);
+      return;
+    }
+    if (this.isGpt()) {
+      const greeting = config.GREETING_INSTRUCTIONS.replace('{APP_NAME}', this.constantsService.public.APP_NAME);
+      this.voiceRealtimeService.sendClientEvent(sessionId, { type: 'response.create', response: { instructions: greeting } });
+    }
+    this.logger.log(`Phone call started: ${sessionId} → account ${account.id} (${account.role})${bookingId ? `, booking ${bookingId}` : ''}`);
   }
 
   private async findAccountByPhone(from: string | undefined) {
     const digits = String(from ?? '').replace(/\D/g, '');
-    const tail = digits.slice(-this.phoneConfig.CALLER_MATCH_DIGITS);
-    if (!tail) return null;
-    return this.accountsService.findOne({ where: { phone: { [Op.like]: `%${tail}` } } });
+    const matchDigits = this.phoneConfig.CALLER_MATCH_DIGITS;
+    if (digits.length < matchDigits) return null;
+    // Caller ID can be spoofed, so it only ever identifies a guest: staff, owner and
+    // admin tools are never reachable by phone. Two guests on one number is ambiguous,
+    // so that caller is treated as unknown rather than given either account.
+    const matches = await this.accountsService.findAll({
+      where: { role: AccountRole.GUEST, phone: { [Op.like]: `%${digits.slice(-matchDigits)}` } },
+      limit: 2,
+    });
+    return matches.length === 1 ? matches[0] : null;
   }
 
   /** Translate the internal socket.io-shaped emits from VoiceGateway handlers into Exotel frames. */
