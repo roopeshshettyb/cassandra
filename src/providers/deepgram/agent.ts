@@ -169,7 +169,8 @@ export function deepgramAgent(config: DeepgramAgentConfig): RealtimeProvider {
 			});
 			ws.on('error', (err) => fail(asError(err)));
 			ws.on('close', () => {
-				if (!ended && !configured && !failed) h.onError?.(new Error('Deepgram Voice Agent closed before the session was ready'));
+				// Closed by Deepgram, not by close(): the caller would otherwise wait in silence.
+				if (!ended && !failed) h.onError?.(new Error(configured ? 'Deepgram Voice Agent connection dropped' : 'Deepgram Voice Agent closed before the session was ready'));
 				ended = true;
 				pending = [];
 				clearTimeout(setupTimer);

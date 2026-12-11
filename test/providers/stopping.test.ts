@@ -109,6 +109,28 @@ describe('sarvam', () => {
 		session.close();
 	});
 
+	test('sarvamStt keeps the call through a refused connection: the vendor error is a warning, not onError', async () => {
+		// The first connection is refused the way Sarvam refuses one opened too soon; the next one hears the caller.
+		server.on('connection', (ws) => {
+			if (connections === 1) {
+				ws.send(JSON.stringify({ event: 'error', message: 'Rate limit exceeded', code: 'rate_limit' }));
+				ws.close();
+			} else ws.send(JSON.stringify({ event: 'transcript.final', text: 'book a room' }));
+		});
+		const errors: string[] = [];
+		const warnings: string[] = [];
+		const heard: string[] = [];
+		const session = sarvamStt({ apiKey: 'k', url, reconnectMs: 10 }).open({
+			onTranscript: (text) => heard.push(text),
+			onEndOfSpeech() {},
+			onError: (e) => errors.push(e.message),
+			onWarning: (e) => warnings.push(e.message),
+		});
+		await until(() => heard.length > 0);
+		expect({ errors, warnings, heard, connections }).toEqual({ errors: [], warnings: ['Rate limit exceeded (rate_limit)'], heard: ['book a room'], connections: 2 });
+		session.close();
+	});
+
 	test('sarvamStt ends the session once on a refused key, without reconnecting', async () => {
 		server.on('connection', (ws) => ws.send(JSON.stringify({ event: 'error', message: 'Invalid subscription key.', code: 'invalid_subscription_key' })));
 		const errors: string[] = [];

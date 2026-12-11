@@ -96,7 +96,7 @@ export function openaiStt(config: OpenaiSttConfig): SttProvider {
 					const error = new Error(event.error?.message ?? 'OpenAI transcription error');
 					// Refused settings mean nothing is transcribed: end it rather than hold audio forever.
 					if (!ready) fail(error);
-					else h.onError?.(error);
+					else h.onWarning?.(error);
 				}
 			});
 			socket.on('error', (err) => fail(asError(err)));
