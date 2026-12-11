@@ -1,6 +1,6 @@
 import { foldSummary, memorySection, readMemory } from '../memory';
 import type { Stage } from '../types/hooks';
-import type { ToolCall, TurnContext } from '../types/llm';
+import type { PromptContext, ToolCall, TurnContext } from '../types/llm';
 import type { Id } from '../types/storage';
 import { detectLanguage, writeTitle } from './chat';
 import type { Runtime } from './create-agent';
@@ -9,15 +9,33 @@ import { maybeJudgeTurn } from './eval';
 import { runAfterTurn, runLoop } from './loop';
 import type { CallUsage } from './report';
 
-// What a transport hands the turn. The message is already admitted.
-export interface TurnInput<Ctx> {
+// What a transport hands the turn. The message is already admitted. Text and cascade voice are answered by the LLM loop;
+// a speech-to-speech vendor answers its own turns. The lane, memory, both saves and the tail are the same for all three.
+export type TurnInput<Ctx> = {
 	ctx: Ctx;
 	chatId: Id;
 	message: string;
-	// Each piece of the reply as it streams. Phase 2 voice passes a sentence splitter that feeds TTS here.
-	onText(text: string): void;
 	// After a title is saved, so a session can send chat_history.
 	onTitle?(title: string): void;
+} & (
+	| {
+			// Each piece of the reply as it streams. Cascade voice passes its sentence splitter, which feeds TTS.
+			onText(text: string): void;
+			// Barge-in or hang-up: no further model call or tool round. A tool already running finishes and is recorded,
+			// and the reply is saved as it streamed so far.
+			signal?: AbortSignal;
+	  }
+	| {
+			// Called once the caller's message is saved, with the TurnContext the vendor's tools run with. Resolves with
+			// what the vendor said and the tools it ran.
+			answer(turn: TurnContext): Promise<Answer>;
+	  }
+);
+
+// A reply as it is saved.
+export interface Answer {
+	text: string;
+	toolCalls: ToolCall[];
 }
 
 export interface TurnOutput {
@@ -34,7 +52,7 @@ interface TurnDone extends TurnOutput {
 	previousTitle: string | null;
 }
 
-// The single runner behind invoke, connect's message event, and phase 2's voice turns.
+// The single runner behind invoke, connect's message event, and voice turns.
 //
 // The turn enters the chat's lane before its first await, so turns on a chat run in arrival order from any transport.
 // The lane is held through the language write and afterTurn, so the next turn reads what this one wrote. Titles,
@@ -66,11 +84,11 @@ async function foreground<Ctx>(rt: Runtime<Ctx>, input: TurnInput<Ctx>): Promise
 			notes: memory.notes,
 			language: memory.chat.language,
 		};
-		stage = 'llm';
-		const prompt = await rt.prompt(ctx, turn);
-		const system = typeof prompt === 'string' ? [prompt, memorySection(turn)] : prompt;
-		const tools = await rt.tools(ctx);
-		const out = await runLoop(rt, { ctx, turn, system, tools, onText: input.onText, spent });
+		stage = 'answer' in input ? 'realtime' : 'llm';
+		const out: Answer =
+			'answer' in input
+				? await input.answer(turn)
+				: await runLoop(rt, { ctx, turn, system: await systemOf(rt, ctx, turn), tools: await rt.tools(ctx), onText: input.onText, spent, signal: input.signal });
 		stage = 'storage';
 		assistantId = await rt.storage.saveMessage(chatId, { role: 'assistant', content: out.text, toolCalls: out.toolCalls.length > 0 ? out.toolCalls : null }, ctx);
 		return {
@@ -112,4 +130,11 @@ async function tail<Ctx>(rt: Runtime<Ctx>, input: TurnInput<Ctx>, done: TurnDone
 		}
 	}
 	if (rt.afterTurn) await runAfterTurn(rt, { ctx, turn: { ...done.turn, reply: done.reply }, assistantId: done.assistantId, replyCalls: done.toolCalls });
+}
+
+// The system messages: a string prompt gets the memory section after it, an array is every system message. Shared with a
+// speech-to-speech call's opening instructions.
+export async function systemOf<Ctx>(rt: Runtime<Ctx>, ctx: Ctx, turn: PromptContext): Promise<string[]> {
+	const prompt = await rt.prompt(ctx, turn);
+	return typeof prompt === 'string' ? [prompt, memorySection(turn)] : prompt;
 }

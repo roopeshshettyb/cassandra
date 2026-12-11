@@ -1,4 +1,5 @@
-// Ordering inside one process. Keys are namespaced by the caller: 'chat:<id>', 'ip:<ip>', 'title:<id>', 'summary:<id>'.
+// Ordering inside one process. Keys are namespaced by the caller: 'chat:<id>', a per-IP count's cache key, 'title:<id>',
+// 'summary:<id>', 'speech-warm:<language>'.
 // shortcut: in-process only, so two servers can run turns of one chat side by side; a storage-backed lock is later work (P8).
 export interface Lanes {
 	// Runs fn once every earlier fn on key has finished, including its after. The returned promise settles with fn, so a
