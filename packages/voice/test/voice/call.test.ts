@@ -1,4 +1,5 @@
-import { createAgent, memoryStorage, type AgentConfig, type LlmEvent, type LlmProvider, type LlmRequest, type ServerEvents, type SttHandlers, type SttProvider, type TtsProvider, type TurnEndEvent, type UsageEvent } from '../../src';
+import { z } from 'zod';
+import { createAgent, memoryStorage, tool, type AgentConfig, type LlmEvent, type LlmProvider, type LlmRequest, type RealtimeProvider, type ServerEvents, type SpeechToSpeechOptions, type SttHandlers, type SttProvider, type TtsProvider, type TurnContext, type TurnEndEvent, type UsageEvent } from '../../src';
 
 // Voice calls end to end through agent.connect, with fake providers and jest's fake clock (which also fakes Date.now).
 type Ctx = { user: string };
@@ -77,6 +78,40 @@ function fakeTts() {
 		},
 	};
 	return { provider, spoken, opened: () => opened };
+}
+
+// One session per open(); the test plays the vendor through the options the core gave it.
+function fakeRealtime() {
+	const sessions: { options: SpeechToSpeechOptions; audio: number; texts: string[]; played: number; updates: unknown[]; closed: boolean }[] = [];
+	const provider: RealtimeProvider = {
+		open(options) {
+			const s = { options, audio: 0, texts: [] as string[], played: 0, updates: [] as unknown[], closed: false };
+			sessions.push(s);
+			return {
+				sendAudio: (audio) => void (s.audio += audio.length),
+				sendText: (t) => void s.texts.push(t),
+				playbackDone: () => void (s.played += 1),
+				update: (change) => void s.updates.push(change),
+				close: () => void (s.closed = true),
+			};
+		},
+	};
+	return { provider, sessions, vendor: () => sessions[sessions.length - 1].options, last: () => sessions[sessions.length - 1] };
+}
+
+// A tool that records the TurnContext it ran with.
+function bookTool() {
+	const seen: TurnContext[] = [];
+	const book = tool<z.ZodObject<{ room: z.ZodString }>, Ctx>({
+		name: 'book',
+		description: 'Books a room.',
+		schema: z.object({ room: z.string() }),
+		run: ({ room }, _ctx, turn) => {
+			seen.push(turn);
+			return { booked: room };
+		},
+	});
+	return { book, seen };
 }
 
 function voiceAgent(config: Partial<AgentConfig<Ctx>>, model = llm([])) {
@@ -405,6 +440,215 @@ describe('cascade', () => {
 	});
 });
 
+describe('speech to speech', () => {
+	test('a reply: the prompt as instructions, its tool run with the saved turn, both messages saved with the core\'s records, usage, the tail', async () => {
+		const rt = fakeRealtime();
+		const { book, seen } = bookTool();
+		const tails: string[] = [];
+		const { connect, storage, spend } = voiceAgent({
+			realtime: rt.provider,
+			tools: [book],
+			afterTurn: { prompt: (_c, t) => (tails.push(t.reply), [{ role: 'user', content: 'note it' }]), tools: [] },
+		});
+		const { session, events, names } = connect();
+		await tick();
+		session.receive('voice_start', undefined);
+		await tick();
+		const vendor = rt.vendor();
+		expect(await vendor.instructions()).toContain('You are the front desk.');
+		expect(vendor.tools.map((t) => t.name)).toEqual(['book']);
+		vendor.onReady?.();
+		// The concierge sends voice_start for every recording and waits for voice_ready each time.
+		session.receive('voice_start', undefined);
+		session.receive('voice_client_chunk', { audio: pcm(0.5) });
+		expect(rt.last().audio).toBe(24000);
+		expect(rt.sessions).toHaveLength(1);
+
+		vendor.onUserText?.('book room 101');
+		const result = vendor.executeTool('book', { room: '101' });
+		await tick();
+		expect(await result).toBe('{"booked":"101"}');
+		vendor.onAssistantText?.('Booked ');
+		vendor.onAssistantText?.('room 101.');
+		vendor.onAudio(Buffer.alloc(4800));
+		vendor.onAudioEnd?.();
+		vendor.onUsage?.({ provider: 'fake-realtime', kind: 'speech-to-speech', units: 300, unit: 'token', tokens: { textIn: 100, audioIn: 150, cachedTextIn: 0, cachedAudioIn: 0, textOut: 20, audioOut: 30 }, costUsd: 0.01 });
+		vendor.onTurn?.({ toolCalls: [] });
+		await tick(100);
+
+		const record = { toolName: 'book', toolCallId: 'call_0', input: { room: '101' }, output: { booked: '101' } };
+		expect(names()).toEqual([
+			'ready', 'voice_ready', 'voice_ready', 'voice_ready', 'voice_user_message', 'session',
+			'voice_text_chunk', 'voice_text_chunk', 'voice_audio_chunk', 'voice_audio_end', 'voice_text_end',
+		]);
+		expect(events.find(([e]) => e === 'voice_text_end')![1]).toEqual({ text: 'Booked room 101.', toolCalls: [record] });
+		const [chat] = await storage.readChats(ctx, 1);
+		const [user, assistant] = await storage.readMessages(chat.id, { limit: 20 }, ctx);
+		expect(seen).toEqual([expect.objectContaining({ chatId: chat.id, message: 'book room 101', messageId: user.id })]);
+		expect([user.content, assistant.content, assistant.toolCalls]).toEqual(['book room 101', 'Booked room 101.', [record]]);
+		expect(tails).toEqual(['Booked room 101.']);
+		expect(spend).toContainEqual(expect.objectContaining({ kind: 'realtime', model: 'fake-realtime', costUsd: 0.01, inputTokens: 100, audioInputTokens: 150, outputTokens: 20, audioOutputTokens: 30, chatId: chat.id }));
+	});
+
+	test("the caller's words can trail the reply: a turn waits for them up to transcriptGraceMs, and replies keep their order", async () => {
+		const rt = fakeRealtime();
+		const { book, seen } = bookTool();
+		const { connect, saved } = voiceAgent({ realtime: rt.provider, tools: [book] });
+		const { session } = connect();
+		await tick();
+		session.receive('voice_start', undefined);
+		await tick();
+		const vendor = rt.vendor();
+
+		const first = vendor.executeTool('book', { room: '7' });
+		await tick(1000);
+		expect(seen).toEqual([]);
+		vendor.onUserText?.('room seven');
+		await first;
+		vendor.onTurn?.({ assistantText: 'Done.', toolCalls: [] });
+
+		// Words that never come: the turn goes without them. Words that come late are not the next reply's.
+		const second = vendor.executeTool('book', { room: '8' });
+		await tick(1499);
+		expect(seen).toHaveLength(1);
+		await tick(1);
+		await second;
+		vendor.onUserText?.('room eight, late');
+		vendor.onTurn?.({ assistantText: 'Also done.', toolCalls: [] });
+
+		// A reply still waiting for words when the next one needs its turn goes first, without them.
+		vendor.onTurn?.({ assistantText: 'Anything else?', toolCalls: [] });
+		const third = vendor.executeTool('book', { room: '9' });
+		vendor.onUserText?.('room nine');
+		await third;
+		vendor.onTurn?.({ assistantText: 'Booked nine.', toolCalls: [] });
+		await tick();
+		expect(seen.map((t) => t.message)).toEqual(['room seven', '', 'room nine']);
+		expect(await saved()).toEqual(['room seven', 'Done.', '', 'Also done.', '', 'Anything else?', 'room nine', 'Booked nine.']);
+		session.close();
+		expect(jest.getTimerCount()).toBe(0);
+	});
+
+	test('a failed opening is tried again; a session stopped while opening, or while a tool waits for words, runs nothing', async () => {
+		const rt = fakeRealtime();
+		const { book, seen } = bookTool();
+		let failures = 1;
+		const { connect } = voiceAgent({
+			realtime: rt.provider,
+			tools: () => {
+				if (failures-- > 0) throw new Error('tools down');
+				return [book];
+			},
+		});
+		const { session, events } = connect();
+		await tick();
+		session.receive('voice_start', undefined);
+		await tick();
+		expect(rt.sessions).toHaveLength(0);
+		expect(events.at(-1)).toEqual(['error', expect.objectContaining({ code: 'voiceFailed' })]);
+
+		session.receive('voice_start', undefined);
+		await tick();
+		expect(rt.sessions).toHaveLength(1);
+
+		session.receive('voice_stop', undefined);
+		session.receive('voice_start', undefined);
+		session.receive('voice_stop', undefined);
+		await tick(10);
+		expect(rt.sessions).toHaveLength(1);
+
+		session.receive('voice_start', undefined);
+		await tick();
+		const waiting = rt.vendor().executeTool('book', { room: '1' });
+		session.receive('voice_stop', undefined);
+		await expect(waiting).rejects.toThrow();
+		expect(seen).toEqual([]);
+		expect(rt.sessions).toHaveLength(2);
+	});
+
+	test('voice_stop mid-reply saves what was said and the tool that ran; a stale session is ignored; a vendor drop closes too', async () => {
+		const rt = fakeRealtime();
+		const { book } = bookTool();
+		const { connect, storage } = voiceAgent({ realtime: rt.provider, tools: [book] });
+		const { session, after, names } = connect();
+		await tick();
+		session.receive('voice_start', undefined);
+		await tick();
+		const stale = rt.vendor();
+		stale.onUserText?.('book nine');
+		await stale.executeTool('book', { room: '9' });
+		stale.onAssistantText?.('Booking it');
+		const at = names().length;
+		session.receive('voice_stop', undefined);
+		await tick();
+		expect(rt.sessions[0].closed).toBe(true);
+		stale.onAssistantText?.('late');
+		stale.onTurn?.({ assistantText: 'late', toolCalls: [] });
+		stale.onClose?.();
+		await expect(stale.executeTool('book', { room: '10' })).rejects.toThrow();
+		await tick();
+		expect(after(at)).toEqual(['voice_closed']);
+		const [chat] = await storage.readChats(ctx, 1);
+		const messages = await storage.readMessages(chat.id, { limit: 20 }, ctx);
+		expect(messages.map((m) => [m.content, m.toolCalls?.length ?? 0])).toEqual([['book nine', 0], ['Booking it', 1]]);
+
+		session.receive('voice_start', undefined);
+		await tick();
+		expect(rt.sessions).toHaveLength(2);
+		const vendor = rt.vendor();
+		vendor.onError?.(new Error('dropped'));
+		vendor.onClose?.();
+		expect(after(at + 1)).toEqual(['error', 'voice_closed']);
+		session.receive('voice_start', undefined);
+		await tick();
+		expect(rt.sessions).toHaveLength(3);
+	});
+
+	test('voice_send_text, voice_playback_done and voice_interrupt; a change of language reaches the vendor', async () => {
+		const rt = fakeRealtime();
+		const { connect, saved } = voiceAgent({ realtime: rt.provider });
+		const { session, after, names } = connect();
+		await tick();
+		const at = names().length;
+		session.receive('voice_send_text', { text: 'kamra book karo' });
+		await tick();
+		expect(rt.last().texts).toEqual(['kamra book karo']);
+		const vendor = rt.vendor();
+		vendor.onReady?.();
+		vendor.onTurn?.({ assistantText: 'आपका कमरा बुक हो गया है।', toolCalls: [] });
+		await tick();
+		expect(rt.last().updates).toEqual([{ instructions: expect.stringContaining('You are the front desk.'), language: 'hi' }]);
+		session.receive('voice_playback_done', undefined);
+		session.receive('voice_interrupt', undefined);
+		expect(rt.last().played).toBe(1);
+		expect(after(at)).toEqual(['voice_turn_end', 'voice_user_message', 'voice_ready', 'session', 'voice_text_end', 'voice_ready', 'voice_interrupted']);
+		expect(await saved()).toEqual(['kamra book karo', 'आपका कमरा बुक हो गया है।']);
+	});
+
+	test('a turn limit ends the call after the reply that passes it, as the vendor answers first; close leaves nothing running', async () => {
+		const rt = fakeRealtime();
+		const { connect, saved } = voiceAgent({ realtime: rt.provider, limits: { maxTurnsPerSession: 1 } });
+		const { session, names, after } = connect();
+		await tick();
+		session.receive('voice_start', undefined);
+		await tick();
+		const vendor = rt.vendor();
+		vendor.onTurn?.({ userTranscript: 'one', assistantText: 'First.', toolCalls: [] });
+		await tick();
+		const at = names().length;
+		vendor.onTurn?.({ userTranscript: 'two', assistantText: 'Second.', toolCalls: [] });
+		await tick();
+		expect(after(at)).toEqual(['error', 'voice_call_ended', 'voice_text_end']);
+		expect(rt.last().closed).toBe(true);
+		expect(await saved()).toEqual(['one', 'First.', 'two', 'Second.']);
+		session.receive('voice_start', undefined);
+		await tick();
+		expect(rt.sessions).toHaveLength(1);
+		session.close();
+		expect(jest.getTimerCount()).toBe(0);
+	});
+});
+
 describe('wiring', () => {
 	test('a text-only agent ignores voice events and sends no voice_ready', async () => {
 		const { connect } = voiceAgent({});
@@ -421,6 +665,7 @@ describe('wiring', () => {
 		const stt = fakeStt().provider;
 		const tts = fakeTts().provider;
 		expect(() => createAgent({ llm: model, prompt: 'p', stt })).toThrow('stt and tts go together');
+		expect(() => createAgent({ llm: model, prompt: 'p', stt, tts, realtime: fakeRealtime().provider })).toThrow('not both');
 		expect(() => createAgent({ llm: model, prompt: 'p', stt, tts, turn: { unfinishedHoldMs: -1 } })).toThrow('unfinishedHoldMs');
 		expect(() => createAgent({ llm: model, prompt: 'p', stt, tts, sentenceTerminators: [] })).toThrow('sentenceTerminators');
 		expect(() => createAgent({ llm: model, prompt: 'p', stt, tts, limits: { maxTurnsPerIp: 5 } }).connect({ ctx: undefined, send: () => {} })).toThrow('needs ip');
