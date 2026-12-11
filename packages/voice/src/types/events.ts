@@ -1,3 +1,4 @@
+import type { BargeInOptions } from './config';
 import type { ToolCall } from './llm';
 import type { Chat, Id, Message } from './storage';
 
@@ -26,7 +27,8 @@ export interface ServerEvents {
 	chat_history: { chats: Chat[]; currentChatId: Id | null };
 	stream_chunk: { content: string };
 	stream_end: { content: string; toolCalls: ToolCall[]; languageCode: string | null };
-	voice_ready: undefined;
+	// The client's barge-in tuning, so no client hard-codes it; null when the pipeline takes no client barge-in.
+	voice_ready: { bargeIn: BargeInOptions | null };
 	voice_user_chunk: { delta: string; isFinal: boolean };
 	voice_user_message: { text: string };
 	voice_text_chunk: { delta: string };
