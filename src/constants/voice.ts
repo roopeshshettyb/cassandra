@@ -52,5 +52,7 @@ export const SPOKEN_DIGITS: Record<string, string> = {
 // 24 kHz mono 16-bit PCM, the only audio on the wire in v1.
 export const PCM_BYTES_PER_SECOND = 48000;
 
-// Greeting and filler audio in storage's cache: `${prefix}${language ?? 'auto'}:${phrase}`, base64 PCM, no expiry.
+// Greeting and filler audio in storage's cache: `${prefix}${language}:${phrase}`, base64 PCM, no expiry.
 export const SPEECH_CACHE_PREFIX = 'numa-ai:speech:';
+// The language part of the key for a phrase with no language, such as the greeting.
+export const SPEECH_CACHE_NO_LANGUAGE = 'auto';
