@@ -81,6 +81,8 @@ async function seed() {
   // organisationId is null for the admin by design, not by omission: admins are
   // platform staff who sit outside every organisation. Guests get theirs from a
   // booking, so they carry none either.
+  // Guests carry a phone: the voice phone bridge matches a caller to a guest
+  // account by the trailing digits of their caller ID (LLM.PHONE.CALLER_MATCH_DIGITS).
   // Order matters: later sections index this array (accounts[3] and accounts[4]
   // are the guests that own the seeded bookings, chats and requests), so new
   // rows go on the end rather than in the middle.
@@ -88,8 +90,8 @@ async function seed() {
     { uuid: 'email:flashpactone+admin@gmail.com',   email: 'flashpactone+admin@gmail.com',   name: 'Seed Admin',        role: AccountRole.ADMIN,       oauthMeta: {}, organisationId: null },
     { uuid: 'email:flashpactone+owner1@gmail.com',  email: 'flashpactone+owner1@gmail.com',  name: 'Hotel Owner One',   role: AccountRole.HOTEL_OWNER, oauthMeta: {}, organisationId: organisations[0].id },
     { uuid: 'email:flashpactone+staff1@gmail.com',  email: 'flashpactone+staff1@gmail.com',  name: 'Staff One',         role: AccountRole.HOTEL_STAFF, oauthMeta: {}, organisationId: organisations[0].id },
-    { uuid: 'email:flashpactone+guest1@gmail.com',  email: 'flashpactone+guest1@gmail.com',  name: 'Guest One',         role: AccountRole.GUEST,       oauthMeta: {}, organisationId: null },
-    { uuid: 'email:flashpactone+guest2@gmail.com',  email: 'flashpactone+guest2@gmail.com',  name: 'Guest Two',         role: AccountRole.GUEST,       oauthMeta: {}, organisationId: null },
+    { uuid: 'email:flashpactone+guest1@gmail.com',  email: 'flashpactone+guest1@gmail.com',  name: 'Guest One',         role: AccountRole.GUEST,       oauthMeta: {}, organisationId: null, phone: '+919800000004' },
+    { uuid: 'email:flashpactone+guest2@gmail.com',  email: 'flashpactone+guest2@gmail.com',  name: 'Guest Two',         role: AccountRole.GUEST,       oauthMeta: {}, organisationId: null, phone: '+919800000005' },
     // Extra staff-side users so the Users screen has something to show, spread
     // across organisations so owner scoping is visible rather than theoretical.
     { uuid: 'email:flashpactone+staff2@gmail.com',  email: 'flashpactone+staff2@gmail.com',  name: 'Staff Two',         role: AccountRole.HOTEL_STAFF, oauthMeta: {}, organisationId: organisations[0].id },
@@ -110,6 +112,7 @@ async function seed() {
     acc.name = row.name;
     acc.role = row.role;
     acc.organisationId = row.organisationId;
+    acc.phone = row.phone ?? null;
     await acc.save();
     accounts.push(acc);
   }
