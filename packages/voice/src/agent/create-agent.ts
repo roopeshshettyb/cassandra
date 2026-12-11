@@ -5,7 +5,8 @@ import type { Awaitable, LlmProvider, PromptContext, Tool } from '../types/llm';
 import type { Storage } from '../types/storage';
 import { resolveVoice, type Voice } from '../voice';
 import { LANGUAGE_SCRIPTS } from './chat';
-import { AgentError, DEFAULT_MESSAGES } from './errors';
+import { AGENT_DEFAULTS, DEFAULT_MESSAGES, LIMIT_DEFAULTS, SUMMARY_DEFAULTS } from '../constants/agent';
+import { AgentError } from './errors';
 import { createLanes, type Lanes } from './lanes';
 import type { LoopPolicy } from './loop';
 import { createReporter, type Reporter } from './report';
@@ -13,10 +14,6 @@ import { connect } from './session';
 import { describeTool } from './tool';
 import { runTurn } from './turn';
 
-const DEFAULT_SUMMARY_INSTRUCTIONS =
-	'You maintain the long-term memory of an AI chat. Write one consolidated summary of about 300 words that keeps every ' +
-	'fact the assistant must remember. Merge the existing summary, if any, with the new messages, and prefer newer ' +
-	'information when they disagree. Skip small talk. Plain prose only.';
 
 // The config with every default applied, checked once in createAgent and trusted after.
 export interface Runtime<Ctx> {
@@ -55,11 +52,11 @@ export function resolveConfig<Ctx>(config: AgentConfig<Ctx>): Runtime<Ctx> {
 	if (!(typeof prompt === 'function' || (typeof prompt === 'string' && prompt.trim() !== ''))) throw new Error('numa-ai: prompt must be a non-empty string or a function');
 	if (Array.isArray(config.tools)) checkTools(config.tools);
 	if (config.afterTurn) checkTools(config.afterTurn.tools);
-	const counts = { maxToolRounds: config.maxToolRounds ?? 8, maxToolCalls: config.maxToolCalls ?? 0, historyLimit: config.memory?.historyLimit ?? 50 };
+	const counts = { maxToolRounds: config.maxToolRounds ?? AGENT_DEFAULTS.maxToolRounds, maxToolCalls: config.maxToolCalls ?? AGENT_DEFAULTS.maxToolCalls, historyLimit: config.memory?.historyLimit ?? AGENT_DEFAULTS.historyLimit };
 	for (const [name, value] of Object.entries({ ...counts, ...config.limits })) {
 		if (!Number.isInteger(value) || value < 0 || (name === 'maxToolRounds' && value < 1)) throw new Error(`numa-ai: ${name} must be a whole number${name === 'maxToolRounds' ? ' of at least 1' : ' of 0 or more'}`);
 	}
-	const languages = config.languages ?? ['en', 'hi', 'kn', 'ta', 'te'];
+	const languages = config.languages ?? AGENT_DEFAULTS.languages;
 	for (const language of languages) if (!LANGUAGE_SCRIPTS[language]) throw new Error(`numa-ai cannot detect language '${language}'`);
 	const evalOptions = config.eval && { sampleRate: config.eval.sampleRate, taskSampleRate: config.eval.taskSampleRate ?? config.eval.sampleRate, judgeModel: config.eval.judgeModel ?? config.llm.model };
 	if (evalOptions && ![evalOptions.sampleRate, evalOptions.taskSampleRate].every((rate) => rate >= 0 && rate <= 1)) throw new Error('numa-ai: eval sample rates must be between 0 and 1');
@@ -73,28 +70,17 @@ export function resolveConfig<Ctx>(config: AgentConfig<Ctx>): Runtime<Ctx> {
 		policy: {
 			maxToolRounds: counts.maxToolRounds,
 			maxToolCalls: counts.maxToolCalls,
-			stopAfterSpokenToolCall: config.stopAfterSpokenToolCall ?? false,
+			stopAfterSpokenToolCall: config.stopAfterSpokenToolCall ?? AGENT_DEFAULTS.stopAfterSpokenToolCall,
 			silenceNudge: config.silenceNudge || null,
 		},
-		chatHistory: config.chatHistory ?? false,
+		chatHistory: config.chatHistory ?? AGENT_DEFAULTS.chatHistory,
 		languages,
 		afterTurn: config.afterTurn ?? null,
 		historyLimit: counts.historyLimit,
 		summary: summary
-			? { model: summary.model ?? 'openai/gpt-4o-mini', instructions: summary.instructions ?? DEFAULT_SUMMARY_INSTRUCTIONS, triggerTokens: summary.triggerTokens ?? 4000 }
+			? { model: summary.model ?? SUMMARY_DEFAULTS.model, instructions: summary.instructions ?? SUMMARY_DEFAULTS.instructions, triggerTokens: summary.triggerTokens ?? SUMMARY_DEFAULTS.triggerTokens }
 			: null,
-		limits: {
-			maxTurnsPerSession: 0,
-			maxTurnsPerIp: 0,
-			maxConcurrentSessionsPerIp: 0,
-			maxSessionSeconds: 0,
-			maxAudioSeconds: 0,
-			maxMessagesPerSession: 0,
-			maxMessagesPerIp: 0,
-			ipWindowMinutes: 60,
-			maxMessageLength: 1000,
-			...config.limits,
-		},
+		limits: { ...LIMIT_DEFAULTS, ...config.limits },
 		messages: { ...DEFAULT_MESSAGES, ...config.messages },
 		eval: evalOptions || null,
 		lanes: createLanes(),
