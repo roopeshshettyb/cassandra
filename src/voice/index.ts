@@ -7,12 +7,13 @@ import { withDefaults } from '../shared';
 import type { AgentConfig, BargeInOptions, TurnOptions } from '../types/config';
 import type { ServerEvents } from '../types/events';
 import type { Awaitable } from '../types/llm';
-import type { Pcm, SttProvider, TtsProvider } from '../types/speech';
+import type { Pcm, RealtimeProvider, SttProvider, TtsProvider } from '../types/speech';
 import type { Id } from '../types/storage';
 import { cascadeCall } from './cascade';
+import { realtimeCall } from './realtime';
 import { sentenceBoundary } from './speaker';
 
-export type Voice<Ctx> = CascadeVoice<Ctx>;
+export type Voice<Ctx> = CascadeVoice<Ctx> | RealtimeVoice;
 
 export interface CascadeVoice<Ctx> {
 	kind: 'cascade';
@@ -23,6 +24,15 @@ export interface CascadeVoice<Ctx> {
 	greeting: ((ctx: Ctx) => Awaitable<string>) | null;
 	fillers: Record<string, string[]>;
 	sentenceEnd: RegExp;
+}
+
+// The vendor hears, takes turns and speaks; the core keeps the chat, the tools and the limits.
+export interface RealtimeVoice {
+	kind: 'realtime';
+	realtime: RealtimeProvider;
+	bargeIn: null;
+	// How long a reply waits for the caller's transcript before it is saved without one.
+	transcriptGraceMs: number;
 }
 
 export type Send = <E extends keyof ServerEvents>(event: E, data: ServerEvents[E]) => void;
@@ -60,9 +70,9 @@ export interface Call {
 
 // AgentConfig to Voice, or null for a text-only agent. A bad option throws, so it fails at startup.
 export function resolveVoice<Ctx>(config: AgentConfig<Ctx>): Voice<Ctx> | null {
-	const { stt, tts } = config;
-	if (!stt && !tts) return null;
-	if (typeof stt?.open !== 'function' || typeof tts?.open !== 'function') throw new Error('numa-ai: stt and tts go together, and each must be a provider');
+	const { stt, tts, realtime } = config;
+	if (!stt && !tts && !realtime) return null;
+	if (realtime && (stt || tts)) throw new Error('numa-ai: pass realtime, or stt and tts, not both');
 	const turn = withDefaults(TURN_DEFAULTS, config.turn ?? {});
 	const bargeIn = withDefaults(BARGE_IN_DEFAULTS, config.bargeIn ?? {});
 	const { affirmationWords, danglingWords, noiseWords, partialNumberDigits, ...waits } = turn;
@@ -70,6 +80,11 @@ export function resolveVoice<Ctx>(config: AgentConfig<Ctx>): Voice<Ctx> | null {
 		if (!Number.isInteger(value) || value < 0) throw new Error(`numa-ai: ${name} must be a whole number of 0 or more`);
 	}
 	if (!(bargeIn.rms > 0 && bargeIn.rms <= 1)) throw new Error('numa-ai: bargeIn.rms must be above 0 and at most 1');
+	if (realtime) {
+		if (typeof realtime.open !== 'function') throw new Error('numa-ai: realtime must be a provider');
+		return { kind: 'realtime', realtime, bargeIn: null, transcriptGraceMs: turn.finalTranscriptGraceMs };
+	}
+	if (typeof stt?.open !== 'function' || typeof tts?.open !== 'function') throw new Error('numa-ai: stt and tts go together, and each must be a provider');
 	const terminators = config.sentenceTerminators ?? SENTENCE_TERMINATORS;
 	if (terminators.length === 0 || terminators.some((t) => t.length !== 1)) throw new Error('numa-ai: sentenceTerminators must be single characters, at least one');
 	const { greeting } = config;
@@ -86,5 +101,5 @@ export function resolveVoice<Ctx>(config: AgentConfig<Ctx>): Voice<Ctx> | null {
 }
 
 export function openCall<Ctx>(rt: Runtime<Ctx>, voice: Voice<Ctx>, line: Line<Ctx>): Call {
-	return cascadeCall(rt, voice, line);
+	return voice.kind === 'cascade' ? cascadeCall(rt, voice, line) : realtimeCall(rt, voice, line);
 }

@@ -161,7 +161,7 @@ export function connect<Ctx>(rt: Runtime<Ctx>, input: ConnectInput<Ctx>): Sessio
 					voiceHandlers[event as VoiceEvent](rt.voice, data);
 				} catch (error) {
 					// A provider that throws as it opens.
-					rt.report.error(error, 'stt', chatId, ctx);
+					rt.report.error(error, rt.voice.kind === 'cascade' ? 'stt' : 'realtime', chatId, ctx);
 					send('error', { code: 'voiceFailed', message: rt.messages.voiceFailed });
 				}
 				return;
