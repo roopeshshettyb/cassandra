@@ -30,7 +30,8 @@ test('the spec example fits AgentConfig', () => {
 		languages: ['en', 'hi', 'kn', 'ta', 'te'],
 		turn: { utteranceEndMs: 1000 },
 		memory: { historyLimit: 50 },
-		limits: { maxTurnsPerSession: 40, messages: { maxTurnsPerSession: 'This voice call has reached its limit.' } },
+		limits: { maxTurnsPerSession: 40 },
+		messages: { maxTurnsPerSession: 'This voice call has reached its limit.' },
 		onUsage: (usage) => {
 			if (usage.kind === 'llm') expect(usage.inputTokens).toBeGreaterThanOrEqual(0);
 		},

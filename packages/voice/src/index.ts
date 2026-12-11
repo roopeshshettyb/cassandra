@@ -1,4 +1,9 @@
 export { PACKAGE_NAME, PACKAGE_VERSION } from './constants';
+export { createAgent } from './agent/create-agent';
+export { AgentError } from './agent/errors';
+export { tool } from './agent/tool';
+export { formatMessages } from './memory';
+export { memoryStorage } from './storage/memory-storage';
 export type * from './types/config';
 export type * from './types/events';
 export type * from './types/hooks';

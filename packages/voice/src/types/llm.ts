@@ -1,4 +1,5 @@
 import type { ZodType } from 'zod';
+import type { Id, Message, Note } from './storage';
 
 export type Awaitable<T> = T | Promise<T>;
 
@@ -11,11 +12,34 @@ export interface ToolCall {
 	error?: string;
 }
 
+// What the agent knows about the turn in progress. Built once per turn from storage, then passed unchanged to
+// prompt, to every tool, and with the reply to afterTurn, so all three see the same turn.
+export interface TurnContext {
+	chatId: Id;
+	// The caller's message, trimmed, and the id storage gave it.
+	message: string;
+	messageId: Id;
+	// Up to memory.historyLimit messages before this one, oldest first, with their tool calls.
+	history: Message[];
+	// The rolling summary of the messages older than history. null when memory.summary is off or none exists yet.
+	summary: string | null;
+	// Newest content per subject, subjects in the order they first appeared. content '' means the subject was cleared.
+	notes: Note[];
+	// The chat's language before this turn: the one detected from the previous reply.
+	language: string | null;
+}
+
+export interface AfterTurnContext extends TurnContext {
+	// The reply exactly as it streamed to the client.
+	reply: string;
+}
+
 export interface Tool<Ctx = unknown> {
 	name: string;
 	description: string;
 	schema: ZodType;
-	run(args: any, ctx: Ctx): unknown;
+	// args are already parsed by schema. The model never sees or writes ctx, so a tool can trust it for ownership checks.
+	run(args: any, ctx: Ctx, turn: TurnContext): unknown;
 }
 
 export type LlmMessage =
@@ -33,13 +57,17 @@ export interface LlmRequest {
 	messages: LlmMessage[];
 	tools?: LlmTool[];
 	model?: string;
+	// Omitted means the provider's default. The agent sends 0.7 for replies, 0 for afterTurn, titles and evals, 0.2 for summaries.
+	temperature?: number;
 	signal?: AbortSignal;
 }
 
 export type LlmEvent =
 	| { type: 'text'; text: string }
-	| { type: 'tool_call'; toolCallId: string; toolName: string; input: Record<string, unknown> }
-	| { type: 'usage'; model: string; inputTokens: number; outputTokens: number };
+	// input is the model's arguments, JSON-parsed when they parse and the raw string when they do not. The agent validates it.
+	| { type: 'tool_call'; toolCallId: string; toolName: string; input: unknown }
+	// The agent prices usage by the model it asked for, so the event carries no model name.
+	| { type: 'usage'; inputTokens: number; outputTokens: number };
 
 export interface LlmProvider {
 	model: string;
