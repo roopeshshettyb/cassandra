@@ -36,6 +36,6 @@ import { LlmEvalModule } from '../llm-eval/llm-eval.module';
     AccountsModule,
   ],
   providers: [ChatRepository, ChatService, ChatLlmService, ChatGateway, VoiceGateway, PhoneGateway, VoiceRealtimeService, DeepgramVoiceAgentService],
-  exports: [ChatRepository, ChatService],
+  exports: [ChatRepository, ChatService, ChatLlmService],
 })
 export class ChatModule {}

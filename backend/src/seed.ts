@@ -8,11 +8,19 @@ import { Hotel } from './hotels/hotels.model';
 import { HotelBrand } from './hotels/brands.model';
 import { HotelAccount } from './hotels/hotel-accounts.model';
 import { Booking } from './bookings/bookings.model';
+import { BookingRoom } from './bookings/booking-rooms.model';
+import { RoomType } from './rooms/room-types.model';
+import { Room, RoomStatus } from './rooms/rooms.model';
+import { RoomInventory } from './rooms/room-inventory.model';
 import { Request, RequestType, RequestUrgency, RequestStatus } from './requests/requests.model';
 import { Chat, ChatType } from './chat/chat.model';
 import { ChatSummary } from './chat-summary/chat-summary.model';
 import { Message, MessageRole } from './messages/message.model';
+import { Note } from './messages/note.model';
 import { LlmEval, EvalDimension } from './llm-eval/llm-eval.model';
+import { HotelIntegration, IntegrationStatus } from './integrations/hotel-integrations.model';
+import { Organisation } from './organisations/organisations.model';
+import { createHash } from 'crypto';
 
 const nodeEnv = process.env.NODE_ENV;
 const envFile = nodeEnv === 'prod' ? 'prod.env' : 'dev.env';
@@ -36,7 +44,7 @@ async function seed() {
     password: process.env.DB_PASSWORD,
     database: process.env.DB_NAME,
     logging: false,
-    models: [Account, Hotel, HotelBrand, HotelAccount, Booking, Request, Chat, ChatSummary, Message, LlmEval],
+    models: [Account, Hotel, HotelBrand, HotelAccount, Booking, BookingRoom, RoomType, Room, RoomInventory, Request, Chat, ChatSummary, Message, Note, LlmEval, HotelIntegration, Organisation],
     define: { underscored: true, timestamps: true, paranoid: true },
     dialectOptions: (process.env.DB_SSL === 'true' || process.env.DB_SSL === '1')
       ? { ssl: { require: true, rejectUnauthorized: false } }
@@ -46,18 +54,50 @@ async function seed() {
   await sequelize.authenticate();
   await sequelize.sync();
 
+  // ── Organisations ───────────────────────────────────────────────────────────
+  // Seeded before accounts because owners and staff reference one. Three of them,
+  // with staff spread across two, so the owner-scoping rule is actually testable:
+  // an owner in one must not see the other's people.
+  const organisationData = [
+    { name: 'Taj Group', description: 'Luxury hotels and palaces across India.' },
+    { name: 'Marriott India', description: 'Marriott-operated properties in India.' },
+    { name: 'Independent Hotels Co', description: 'Single-property independent operators.' },
+  ];
+
+  const organisations: Organisation[] = [];
+  for (const row of organisationData) {
+    const orgLookup: any = { where: { name: row.name }, defaults: row, paranoid: false };
+    const [org] = await Organisation.findOrCreate(orgLookup);
+    await restoreIfSoftDeleted(org);
+    org.description = row.description;
+    await org.save();
+    organisations.push(org);
+  }
+
   // ── Accounts ────────────────────────────────────────────────────────────────
   // uuid uses the `email:` form so seeded users can sign in via the email OTP flow.
   // Gmail plus-addressing: every OTP mail lands in the real flashpactone@gmail.com
   // inbox while each address stays a distinct account.
-  // phone drives the voice phone bridge: callers are matched to accounts by the
-  // trailing digits of their caller ID (see LLM.PHONE.CALLER_MATCH_DIGITS).
+  // organisationId is null for the admin by design, not by omission: admins are
+  // platform staff who sit outside every organisation. Guests get theirs from a
+  // booking, so they carry none either.
+  // Guests carry a phone: the voice phone bridge matches a caller to a guest
+  // account by the trailing digits of their caller ID (LLM.PHONE.CALLER_MATCH_DIGITS).
+  // Order matters: later sections index this array (accounts[3] and accounts[4]
+  // are the guests that own the seeded bookings, chats and requests), so new
+  // rows go on the end rather than in the middle.
   const accountData = [
-    { uuid: 'email:flashpactone+admin@gmail.com',  email: 'flashpactone+admin@gmail.com',  name: 'Seed Admin',      role: AccountRole.ADMIN,       phone: '+919800000001', oauthMeta: {} },
-    { uuid: 'email:flashpactone+owner1@gmail.com', email: 'flashpactone+owner1@gmail.com', name: 'Hotel Owner One', role: AccountRole.HOTEL_OWNER, phone: '+919800000002', oauthMeta: {} },
-    { uuid: 'email:flashpactone+staff1@gmail.com', email: 'flashpactone+staff1@gmail.com', name: 'Staff One',       role: AccountRole.HOTEL_STAFF, phone: '+919800000003', oauthMeta: {} },
-    { uuid: 'email:flashpactone+guest1@gmail.com', email: 'flashpactone+guest1@gmail.com', name: 'Guest One',       role: AccountRole.GUEST,       phone: '+919800000004', oauthMeta: {} },
-    { uuid: 'email:flashpactone+guest2@gmail.com', email: 'flashpactone+guest2@gmail.com', name: 'Guest Two',       role: AccountRole.GUEST,       phone: '+919800000005', oauthMeta: {} },
+    { uuid: 'email:flashpactone+admin@gmail.com',   email: 'flashpactone+admin@gmail.com',   name: 'Seed Admin',        role: AccountRole.ADMIN,       oauthMeta: {}, organisationId: null },
+    { uuid: 'email:flashpactone+owner1@gmail.com',  email: 'flashpactone+owner1@gmail.com',  name: 'Hotel Owner One',   role: AccountRole.HOTEL_OWNER, oauthMeta: {}, organisationId: organisations[0].id },
+    { uuid: 'email:flashpactone+staff1@gmail.com',  email: 'flashpactone+staff1@gmail.com',  name: 'Staff One',         role: AccountRole.HOTEL_STAFF, oauthMeta: {}, organisationId: organisations[0].id },
+    { uuid: 'email:flashpactone+guest1@gmail.com',  email: 'flashpactone+guest1@gmail.com',  name: 'Guest One',         role: AccountRole.GUEST,       oauthMeta: {}, organisationId: null, phone: '+919800000004' },
+    { uuid: 'email:flashpactone+guest2@gmail.com',  email: 'flashpactone+guest2@gmail.com',  name: 'Guest Two',         role: AccountRole.GUEST,       oauthMeta: {}, organisationId: null, phone: '+919800000005' },
+    // Extra staff-side users so the Users screen has something to show, spread
+    // across organisations so owner scoping is visible rather than theoretical.
+    { uuid: 'email:flashpactone+staff2@gmail.com',  email: 'flashpactone+staff2@gmail.com',  name: 'Staff Two',         role: AccountRole.HOTEL_STAFF, oauthMeta: {}, organisationId: organisations[0].id },
+    { uuid: 'email:flashpactone+owner2@gmail.com',  email: 'flashpactone+owner2@gmail.com',  name: 'Hotel Owner Two',   role: AccountRole.HOTEL_OWNER, oauthMeta: {}, organisationId: organisations[1].id },
+    { uuid: 'email:flashpactone+staff3@gmail.com',  email: 'flashpactone+staff3@gmail.com',  name: 'Staff Three',       role: AccountRole.HOTEL_STAFF, oauthMeta: {}, organisationId: organisations[1].id },
+    { uuid: 'email:flashpactone+owner3@gmail.com',  email: 'flashpactone+owner3@gmail.com',  name: 'Hotel Owner Three', role: AccountRole.HOTEL_OWNER, oauthMeta: {}, organisationId: organisations[2].id },
   ];
   const accounts: Account[] = [];
   for (const row of accountData) {
@@ -71,7 +111,8 @@ async function seed() {
     acc.uuid = row.uuid;
     acc.name = row.name;
     acc.role = row.role;
-    acc.phone = row.phone;
+    acc.organisationId = row.organisationId;
+    acc.phone = row.phone ?? null;
     await acc.save();
     accounts.push(acc);
   }
@@ -260,13 +301,70 @@ async function seed() {
     }
   }
 
+  // ── Room Types & Rooms ───────────────────────────────────────────────────────
+  // totalRooms counts only rooms in service.
+  const roomTypeTemplates = [
+    {
+      name: 'Deluxe King', maxOccupancy: 2, firstRoom: 101, count: 12,
+      unavailable: { 112: RoomStatus.MAINTENANCE },
+      perks: ['Breakfast included', 'Free Wi-Fi', 'City view'],
+    },
+    {
+      name: 'Twin Double', maxOccupancy: 4, firstRoom: 201, count: 8,
+      unavailable: { 208: RoomStatus.OUT_OF_SERVICE },
+      perks: ['Breakfast included', 'Free Wi-Fi'],
+    },
+    {
+      name: 'Executive Suite', maxOccupancy: 3, firstRoom: 301, count: 4,
+      unavailable: {},
+      perks: ['Breakfast included', 'Airport pickup', 'Lounge access', 'Late checkout'],
+    },
+  ];
+
+  for (const hotel of hotels) {
+    for (const template of roomTypeTemplates) {
+      const roomNumbers = Array.from({ length: template.count }, (_, i) => template.firstRoom + i);
+      const sellable = roomNumbers.filter((n) => !template.unavailable[n]).length;
+
+      const roomTypeDefaults: any = {
+        hotelId: hotel.id,
+        name: template.name,
+        perks: template.perks,
+        maxOccupancy: template.maxOccupancy,
+        totalRooms: sellable,
+      };
+      const [roomType] = await RoomType.findOrCreate({
+        where: { hotelId: hotel.id, name: template.name },
+        defaults: roomTypeDefaults,
+        paranoid: false,
+      });
+      await restoreIfSoftDeleted(roomType);
+
+      for (const roomNumber of roomNumbers) {
+        const roomDefaults: any = {
+          hotelId: hotel.id,
+          roomTypeId: roomType.id,
+          roomNumber: String(roomNumber),
+          status: template.unavailable[roomNumber] || RoomStatus.ACTIVE,
+        };
+        const [room] = await Room.findOrCreate({
+          where: { hotelId: hotel.id, roomNumber: String(roomNumber) },
+          defaults: roomDefaults,
+          paranoid: false,
+        });
+        await restoreIfSoftDeleted(room);
+      }
+    }
+  }
+
   // ── Bookings ─────────────────────────────────────────────────────────────────
   const now = new Date();
   const d = (offsetDays: number, h = 15, m = 0) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offsetDays, h, m, 0);
 
   const bookingData = [
-    // Guest One is currently mid-stay so the guest portal/concierge is testable
-    { guestId: accounts[3].id, hotelId: hotels[0].id, startTime: d(-1), endTime: d(2, 11), roomNumber: '301' },
+    // Guest One is currently mid-stay so the guest portal/concierge is testable.
+    // externalId links this row to the seeded PMS integration test token below.
+    { guestId: accounts[3].id, hotelId: hotels[0].id, startTime: d(-1), endTime: d(2, 11), roomNumber: '301', externalId: 'pms-res-301' },
     { guestId: accounts[3].id, hotelId: hotels[1].id, startTime: d(14), endTime: d(16, 10), roomNumber: '512' },
     { guestId: accounts[4].id, hotelId: hotels[0].id, startTime: d(14), endTime: d(16, 10), roomNumber: '204' },
     { guestId: accounts[4].id, hotelId: hotels[2].id, startTime: d(21, 16), endTime: d(23, 11), roomNumber: '118' },
@@ -291,6 +389,7 @@ async function seed() {
       staffNotes: ['Delivered at 19:30'],
       data: [{ name: 'Club Sandwich', quantity: 1, notes: 'No mayo' }, { name: 'Mineral Water', quantity: 2 }],
       urgency: RequestUrgency.MEDIUM, status: RequestStatus.COMPLETED,
+      externalId: 'pms-req-301-room-service',
     },
     {
       hotelId: hotels[0].id, guestId: accounts[3].id, bookingId: bookings[0].id,
@@ -329,6 +428,24 @@ async function seed() {
     });
     await restoreIfSoftDeleted(request);
   }
+
+  // ── PMS Integration ──────────────────────────────────────────────────────────
+  // Fixed, documented dev/test token (never a real generated secret) so anyone
+  // running seed can immediately curl the webhook routes for hotels[0]. Hashed
+  // with the same algorithm HotelIntegrationsService uses, so it validates
+  // exactly like a real generated token would.
+  const devIntegrationToken = 'dev-test-integration-token-do-not-use-in-prod';
+  const devIntegrationTokenHash = createHash('sha256').update(devIntegrationToken).digest('hex');
+  await HotelIntegration.findOrCreate({
+    where: { hotelId: hotels[0].id },
+    defaults: {
+      hotelId: hotels[0].id,
+      tokenHash: devIntegrationTokenHash,
+      tokenPrefix: devIntegrationToken.slice(0, 8),
+      status: IntegrationStatus.ACTIVE,
+      createdByAccountId: accounts[1].id,
+    } as any,
+  });
 
   // ── Chats, Messages & LLM Evals ─────────────────────────────────────────────
   const judgeModel = 'google/gemini-3.1-flash-lite';
@@ -426,6 +543,117 @@ async function seed() {
     await LlmEval.create(chatTitleEval);
   }
 
+  // ── Reservation Enquiries ────────────────────────────────────────────────────
+  // Anonymous chats on the public booking line: no account, no booking. Each
+  // note_reservation_dates and add_note call is also written to `notes`, one row
+  // per field as the tools write them, so AI Bookings and the agent's notes agree.
+  // A hotel that already has reservation chats is left alone.
+  const ymd = (offsetDays: number) => d(offsetDays).toISOString().slice(0, 10);
+  const day = (offsetDays: number, locale: string) => d(offsetDays).toLocaleDateString(locale, { day: 'numeric', month: 'long' });
+  let seedCallId = 0;
+  const call = (toolName: string, input: Record<string, unknown>) => ({
+    toolName,
+    toolCallId: `seed-res-${++seedCallId}`,
+    input,
+    output: JSON.stringify({ success: true, data: input }),
+  });
+  const noted = (input: Record<string, unknown>) => call('note_reservation_dates', input);
+
+  const priya = { checkInDate: ymd(30), checkOutDate: ymd(32), partySize: 2, guestName: 'Priya Sharma', guestPhone: '9000012345', guestEmail: 'priya.sharma@example.com' };
+  const rahul = { checkInDate: ymd(46), checkOutDate: ymd(48), partySize: 3, guestName: 'Rahul Verma', guestPhone: '9000067890', guestEmail: 'rahul.verma@example.com' };
+  const arjun = { checkInDate: ymd(10), checkOutDate: ymd(11), partySize: 1, guestName: 'Arjun Rao', guestPhone: '9000054321', guestEmail: 'arjun.rao@example.com' };
+
+  const reservationChatData: any[] = [
+    {
+      // A full booking, detail by detail, with an occasion and a preference.
+      hotelId: hotels[0].id, languageCode: 'en',
+      messages: [
+        { role: MessageRole.USER, content: `I'd like a room from ${day(30, 'en-GB')} to ${day(32, 'en-GB')}.` },
+        { role: MessageRole.ASSISTANT, content: `${day(30, 'en-GB')} to ${day(32, 'en-GB')}, two nights. How many guests will be staying?`, toolCalls: [noted({ checkInDate: priya.checkInDate, checkOutDate: priya.checkOutDate })] },
+        { role: MessageRole.USER, content: 'Two adults.' },
+        { role: MessageRole.ASSISTANT, content: 'Two guests. May I have your name, please?', toolCalls: [noted({ partySize: priya.partySize })] },
+        { role: MessageRole.USER, content: 'Priya Sharma, P R I Y A.' },
+        { role: MessageRole.ASSISTANT, content: 'Thank you, Priya. What number can the team reach you on?', toolCalls: [noted({ guestName: priya.guestName })] },
+        { role: MessageRole.USER, content: '9000012345, and my email is priya.sharma@example.com' },
+        { role: MessageRole.ASSISTANT, content: 'That is 90 00 01 23 45, and priya dot sharma at example dot com. Is that all correct?', toolCalls: [noted({ guestPhone: priya.guestPhone, guestEmail: priya.guestEmail })] },
+        { role: MessageRole.USER, content: "Yes. It's our anniversary, so a quiet room would be lovely." },
+        {
+          role: MessageRole.ASSISTANT,
+          content: "Happy anniversary! I've passed your enquiry to the team, and they'll be in touch to confirm.",
+          toolCalls: [call('record_reservation_enquiry', { ...priya, specialRequests: 'Anniversary; a quiet room' }), noted({ occasion: 'Anniversary' }), call('add_note', { subject: 'preference', content: 'Would like a quiet room' })],
+        },
+      ],
+    },
+    {
+      // A question and nothing more: shows under "All", not "Booked".
+      hotelId: hotels[0].id, languageCode: 'en',
+      messages: [
+        { role: MessageRole.USER, content: 'Do you have an airport pickup?' },
+        { role: MessageRole.ASSISTANT, content: "I don't have that to hand, but the hotel team will confirm it. When were you thinking of staying?" },
+        { role: MessageRole.USER, content: "Not sure yet, I'll come back later." },
+        { role: MessageRole.ASSISTANT, content: "Of course. Whenever you're ready, I'm here." },
+      ],
+    },
+    {
+      // In Hindi, with the check-in corrected partway: the newer note wins.
+      hotelId: hotels[1].id, languageCode: 'hi',
+      messages: [
+        { role: MessageRole.USER, content: `नमस्ते, मुझे ${day(45, 'hi-IN')} से ${day(48, 'hi-IN')} तक कमरा चाहिए।` },
+        { role: MessageRole.ASSISTANT, content: `${day(45, 'hi-IN')} से ${day(48, 'hi-IN')} तक, तीन रातें। कितने लोग रुकेंगे?`, toolCalls: [noted({ checkInDate: ymd(45), checkOutDate: rahul.checkOutDate })] },
+        { role: MessageRole.USER, content: `माफ़ कीजिए, ${day(46, 'hi-IN')} से। हम तीन लोग हैं।` },
+        { role: MessageRole.ASSISTANT, content: `ठीक है, ${day(46, 'hi-IN')} से ${day(48, 'hi-IN')} तक, तीन लोग। आपका नाम क्या है?`, toolCalls: [noted({ checkInDate: rahul.checkInDate, checkOutDate: rahul.checkOutDate, partySize: rahul.partySize })] },
+        { role: MessageRole.USER, content: 'राहुल वर्मा। फ़ोन 9000067890, ईमेल rahul.verma@example.com' },
+        { role: MessageRole.ASSISTANT, content: 'धन्यवाद, राहुल जी। फ़ोन 90 00 06 78 90, ईमेल rahul dot verma at example dot com। क्या सब सही है?', toolCalls: [noted({ guestName: rahul.guestName, guestPhone: rahul.guestPhone, guestEmail: rahul.guestEmail })] },
+        { role: MessageRole.USER, content: 'हाँ, सही है।' },
+        { role: MessageRole.ASSISTANT, content: 'आपकी पूछताछ होटल टीम को भेज दी गई है, वे पुष्टि के लिए संपर्क करेंगे।', toolCalls: [call('record_reservation_enquiry', rahul)] },
+      ],
+    },
+    {
+      // Dates and party noted, then they left before giving a name: no enquiry.
+      hotelId: hotels[1].id, languageCode: 'en',
+      messages: [
+        { role: MessageRole.USER, content: `Anything for four people from ${day(60, 'en-GB')} to ${day(63, 'en-GB')}?` },
+        { role: MessageRole.ASSISTANT, content: "I can't see availability, but the team can confirm it. May I take your name so they can get back to you?", toolCalls: [noted({ checkInDate: ymd(60), checkOutDate: ymd(63), partySize: 4 })] },
+        { role: MessageRole.USER, content: "I'll think about it, thanks." },
+        { role: MessageRole.ASSISTANT, content: "Of course. I've kept your dates, so just come back when you're ready." },
+      ],
+    },
+    {
+      // Everything in one message, with a dietary note.
+      hotelId: hotels[2].id, languageCode: 'en',
+      messages: [
+        { role: MessageRole.USER, content: `A room for one, ${day(10, 'en-GB')} to ${day(11, 'en-GB')}. Arjun Rao, 9000054321, arjun.rao@example.com. I'm vegetarian.` },
+        {
+          role: MessageRole.ASSISTANT,
+          content: `One guest, ${day(10, 'en-GB')} to ${day(11, 'en-GB')}, for Arjun Rao. Phone 90 00 05 43 21, email arjun dot rao at example dot com. Is that all right?`,
+          toolCalls: [noted(arjun), call('add_note', { subject: 'preference', content: 'Vegetarian' })],
+        },
+        { role: MessageRole.USER, content: 'Yes, perfect.' },
+        { role: MessageRole.ASSISTANT, content: "Your enquiry is with the team, and they'll be in touch to confirm.", toolCalls: [call('record_reservation_enquiry', { ...arjun, specialRequests: 'Vegetarian' })] },
+      ],
+    },
+  ];
+
+  const reservationWhere: any = { chatType: ChatType.RESERVATION };
+  const seededHotelIds = new Set((await Chat.findAll({ where: reservationWhere, attributes: ['hotelId'], paranoid: false })).map((chat) => chat.hotelId));
+  for (const row of reservationChatData.filter((chat) => !seededHotelIds.has(chat.hotelId))) {
+    const chatRow: any = { accountId: null, bookingId: null, hotelId: row.hotelId, chatType: ChatType.RESERVATION, languageCode: row.languageCode };
+    const chat = await Chat.create(chatRow);
+    let said: Message | null = null;
+    for (const msg of row.messages) {
+      const messageData: any = { chatId: chat.id, role: msg.role, content: msg.content, toolCalls: msg.toolCalls ?? null };
+      const message = await Message.create(messageData);
+      said = msg.role === MessageRole.USER ? message : said;
+      for (const toolCall of msg.toolCalls ?? []) {
+        const fields = toolCall.toolName === 'add_note' ? { [toolCall.input.subject]: toolCall.input.content } : toolCall.toolName === 'note_reservation_dates' ? toolCall.input : {};
+        for (const [subject, content] of Object.entries(fields)) {
+          const noteData: any = { chatId: chat.id, accountId: null, hotelId: row.hotelId, sourceMessageId: said.id, subject, content: String(content) };
+          await Note.create(noteData);
+        }
+      }
+    }
+  }
+
   // Flow-level eval examples (no chat/message context): extraction pipelines.
   const taskEvalExamples: any[] = [
     { dimension: EvalDimension.DOCUMENT_EXTRACTION, passed: true, reasoning: 'Extracted dates, guest email, and room number match the reservation image.' },
@@ -441,6 +669,7 @@ async function seed() {
     }
   }
 
+  console.log(`PMS integration test token for hotel "${hotels[0].name}" (id ${hotels[0].id}): ${devIntegrationToken}`);
   console.log('Seed completed.');
   process.exit(0);
 }

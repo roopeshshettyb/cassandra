@@ -12,10 +12,17 @@ import { Booking } from '../bookings/bookings.model';
 import { Request } from '../requests/requests.model';
 import { Chat } from '../chat/chat.model';
 import { Message } from '../messages/message.model';
+import { Note } from '../messages/note.model';
 import { MenuItem } from '../restaurant/restaurant.model';
 import { Cost } from '../costs/costs.model';
 import { ChatSummary } from '../chat-summary/chat-summary.model';
 import { LlmEval } from '../llm-eval/llm-eval.model';
+import { Organisation } from '../organisations/organisations.model';
+import { HotelIntegration } from '../integrations/hotel-integrations.model';
+import { RoomType } from '../rooms/room-types.model';
+import { Room } from '../rooms/rooms.model';
+import { RoomInventory } from '../rooms/room-inventory.model';
+import { BookingRoom } from '../bookings/booking-rooms.model';
 
 export const SEQUELIZE_DATABASE_PROVIDER = 'SEQUELIZE_DATABASE_PROVIDER';
 
@@ -26,7 +33,7 @@ export const DATABASE_PROVIDERS = [
       const config = databaseConfig.databaseConfiguration;
       const sequelize = new Sequelize({
         ...config,
-        models: [Sample, Account, Notification, Hotel, HotelAccount, HotelBrand, Booking, Chat, Message, Request, MenuItem, Cost, ChatSummary, LlmEval],
+        models: [Sample, Account, Notification, Hotel, HotelAccount, HotelBrand, Booking, Chat, Message, Request, MenuItem, Cost, ChatSummary, LlmEval, HotelIntegration, Organisation, RoomType, Room, RoomInventory, BookingRoom, Note],
       });
       await sequelize.authenticate();
       try {
@@ -63,6 +70,21 @@ export const DATABASE_PROVIDERS = [
         "UPDATE hotel_accounts SET role = 'hotel_staff' WHERE role IS NULL",
         "UPDATE hotel_accounts SET status = 'active' WHERE status IS NULL",
         "UPDATE hotel_accounts ha SET role = 'hotel_owner' FROM accounts a WHERE ha.account_id = a.id AND a.role = 'hotel_owner'",
+        'ALTER TABLE bookings ADD COLUMN IF NOT EXISTS external_id VARCHAR(255)',
+        'ALTER TABLE bookings ADD COLUMN IF NOT EXISTS status VARCHAR(255)',
+        "UPDATE bookings SET status = 'confirmed' WHERE status IS NULL",
+        'ALTER TABLE requests ADD COLUMN IF NOT EXISTS external_id VARCHAR(255)',
+        'CREATE UNIQUE INDEX IF NOT EXISTS bookings_hotel_id_external_id_unique ON bookings (hotel_id, external_id) WHERE external_id IS NOT NULL',
+        'CREATE UNIQUE INDEX IF NOT EXISTS requests_hotel_id_external_id_unique ON requests (hotel_id, external_id) WHERE external_id IS NOT NULL',
+        // Reservation chats are anonymous (no account) and hotel-scoped rather
+        // than booking-scoped, so account_id has to give up NOT NULL.
+        'ALTER TABLE chats ALTER COLUMN account_id DROP NOT NULL',
+        'ALTER TABLE chats ADD COLUMN IF NOT EXISTS hotel_id INTEGER REFERENCES hotels(id)',
+        "ALTER TYPE enum_chats_chat_type ADD VALUE IF NOT EXISTS 'reservation'",
+        // Skipping this locks everyone out — the model declares the column, so
+        // every account query selects it. Check information_schema, not the log
+        // above: ownership is tested before IF NOT EXISTS, so it errors regardless.
+        'ALTER TABLE accounts ADD COLUMN IF NOT EXISTS organisation_id INTEGER REFERENCES organisations(id)',
       ];
       for (let i = 0; i < migrations.length; i++) {
         try {

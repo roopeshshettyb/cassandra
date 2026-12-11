@@ -1,5 +1,5 @@
 import { Box, Typography } from '@mui/material';
-import { NAVY, NAVY_GRADIENT, MUTED, BORDER, BG, SHADOW, SHADOW_HOVER, TEXT_MUTED_DARK, STATUS_ERROR } from '../../theme';
+import { NAVY, NAVY_GRADIENT, MUTED, BORDER, BG, SHADOW, SHADOW_HOVER, TEXT_MUTED_DARK, STATUS_ERROR, STATUS_CONTRAST, TEXT_FAINT_LIGHT } from '../../theme';
 import { ROW_SX, StatusChip } from './AppCards';
 import { motion } from 'framer-motion';
 import PersonIcon from '@mui/icons-material/Person';
@@ -9,6 +9,7 @@ import DescriptionIcon from '@mui/icons-material/Description';
 import ArrowForwardIosIcon from '@mui/icons-material/ArrowForwardIos';
 import EditIcon from '@mui/icons-material/Edit';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
+import constants from '../../constants.json';
 
 const getLuminance = (hex) => {
   const c = (hex || '').replace('#', '');
@@ -28,7 +29,7 @@ const BookingCard = ({ data, navigate, onEdit, onDelete }) => {
   const themeConfig = booking.hotel?.themeConfig || booking.hotel?.brand?.themeConfig;
   const primary = themeConfig?.primaryColor;
   const secondary = themeConfig?.secondaryColor;
-  const accent = primary || '#D4AF37';
+  const accent = primary || constants.THEME_DEFAULTS.PRIMARY_COLOR;
   const headerGradient = primary
     ? `linear-gradient(135deg, ${primary} 0%, ${secondary || primary} 100%)`
     : NAVY_GRADIENT;
@@ -42,7 +43,11 @@ const BookingCard = ({ data, navigate, onEdit, onDelete }) => {
   const now = new Date();
   const isActive = start && end && now >= start && now <= end;
   const isPast = end && now > end;
-  const status = isActive ? 'Active' : isPast ? 'Past' : 'Upcoming';
+  // Confirmed bookings show Active/Past/Upcoming; any other status is shown as is.
+  const isCancelled = booking.status === constants.BOOKING_STATUS_CANCELLED;
+  const status = booking.status !== constants.BOOKING_STATUS_DEFAULT
+    ? constants.BOOKING_STATUSES.find((s) => s.value === booking.status).label
+    : (isActive ? 'Active' : isPast ? 'Past' : 'Upcoming');
   const guestName = booking.guest?.name || booking.guest?.email || null;
   const hasDoc = !!booking.reservationDocumentS3Key;
 
@@ -70,7 +75,7 @@ const BookingCard = ({ data, navigate, onEdit, onDelete }) => {
             <Box sx={{
               width: 42, height: 42, borderRadius: 1.5, flexShrink: 0,
               overflow: 'hidden', bgcolor: 'rgba(255,255,255,0.18)',
-              border: '2px solid rgba(255,255,255,0.35)',
+              border: `2px solid ${TEXT_FAINT_LIGHT}`,
               display: 'flex', alignItems: 'center', justifyContent: 'center',
               boxShadow: '0 2px 6px rgba(0,0,0,0.15)',
             }}>
@@ -94,8 +99,8 @@ const BookingCard = ({ data, navigate, onEdit, onDelete }) => {
             </Typography>
           </Box>
           {/* Status badge */}
-          <Box sx={{ position: 'absolute', top: 14, right: 14, px: 1.5, py: 0.4, borderRadius: 99, bgcolor: 'rgba(0,0,0,0.22)' }}>
-            <Typography sx={{ fontSize: 10, fontWeight: 700, color: badgeTextColor, whiteSpace: 'nowrap' }}>{status}</Typography>
+          <Box sx={{ position: 'absolute', top: 14, right: 14, px: 1.5, py: 0.4, borderRadius: 99, bgcolor: isCancelled ? STATUS_ERROR : 'rgba(0,0,0,0.22)' }}>
+            <Typography sx={{ fontSize: 10, fontWeight: 700, color: isCancelled ? STATUS_CONTRAST : badgeTextColor, whiteSpace: 'nowrap' }}>{status}</Typography>
           </Box>
         </Box>
 

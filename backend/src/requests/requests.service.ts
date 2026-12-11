@@ -1,8 +1,9 @@
 import { Inject, Injectable, ForbiddenException, NotFoundException, BadRequestException, forwardRef } from '@nestjs/common';
 import { REQUESTS_REPOSITORY } from './requests.repository';
 import { Request, RequestStatus } from './requests.model';
-import { CreateRequestDto, UpdateRequestDto } from './requests.dto';
+import { CreateRequestDto, UpdateRequestDto, RequestExternalUpsertPayload } from './requests.dto';
 import { RequestQueryOptions } from './requests.query';
+import { buildListWhere, getListFilters, validateListQuery, ListQuery } from '../common/filters/list-filters';
 import { Account, AccountRole } from '../accounts/accounts.model';
 import { BookingsService } from '../bookings/bookings.service';
 import { HotelsService } from '../hotels/hotels.service';
@@ -10,7 +11,7 @@ import { Hotel } from '../hotels/hotels.model';
 import { Booking } from '../bookings/bookings.model';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ConstantsService } from '../common/constants/constants.service';
-import { Op, literal } from 'sequelize';
+import { Op, literal, UniqueConstraintError } from 'sequelize';
 
 @Injectable()
 export class RequestsService {
@@ -21,6 +22,10 @@ export class RequestsService {
     private readonly notificationsService: NotificationsService,
     private readonly constantsService: ConstantsService,
   ) {}
+
+  private get requestsConfig() {
+    return this.constantsService.private.REQUESTS;
+  }
 
   private async getWhereForAccount(currentAccount: Account): Promise<{ [key: string]: any } | null> {
     if (currentAccount.role === AccountRole.ADMIN) {
@@ -57,10 +62,21 @@ export class RequestsService {
     throw new ForbiddenException();
   }
 
-  async findAllForAccount(currentAccount: Account, options?: Pick<RequestQueryOptions, 'sortBy' | 'sortOrder'>) {
+  /** The filters this list offers, derived from the Request model's flagged columns. */
+  getListFilterMeta() {
+    return { success: true, message: null, data: getListFilters(Request) };
+  }
+
+  async findAllForAccount(
+    currentAccount: Account,
+    options?: Pick<RequestQueryOptions, 'sortBy' | 'sortOrder'> & ListQuery,
+  ) {
     const where = await this.getWhereForAccount(currentAccount);
 
+    validateListQuery(Request, options, ['sortBy', 'sortOrder']);
+    // The account scope goes in first, so every filter narrows within what this account may see.
     const findOptions: any = {
+      where: buildListWhere(Request, options, where ? { ...where } : {}),
       order: this.buildRequestOrder(options),
       include: [
         { model: Hotel, as: 'hotel', attributes: ['id', 'name'] },
@@ -68,10 +84,6 @@ export class RequestsService {
         { model: Booking, as: 'booking', attributes: ['id'] },
       ],
     };
-
-    if (where) {
-      findOptions.where = where;
-    }
 
     const requests = await this.requestsRepository.findAll(findOptions);
 
@@ -138,6 +150,54 @@ export class RequestsService {
     };
   }
 
+  // Called only from the integrations webhook path (hotelId is already trusted,
+  // resolved from the integration token). Upserts by (hotelId, externalId); the
+  // guest is resolved from the booking, never supplied directly by the PMS payload.
+  //
+  // Retries once on a unique-constraint conflict — see BookingsService.upsertByExternalId
+  // for why find-then-create needs this under concurrent identical-externalId delivery.
+  async upsertByExternalId(
+    hotelId: number,
+    payload: RequestExternalUpsertPayload,
+    isRetry = false,
+  ): Promise<{ record: Request; created: boolean }> {
+    try {
+      const booking = await this.bookingsService.findByExternalId(hotelId, payload.bookingExternalId);
+      if (!booking) {
+        throw new BadRequestException(this.constantsService.private.INTEGRATIONS.ERROR_BOOKING_NOT_FOUND_FOR_REQUEST);
+      }
+
+      const existing = await this.requestsRepository.findOne({ where: { hotelId, externalId: payload.externalId } });
+      if (existing) {
+        existing.bookingId = booking.id;
+        existing.guestId = booking.guestId;
+        existing.requestType = payload.requestType;
+        existing.urgency = payload.urgency;
+        if (payload.status) existing.status = payload.status;
+        if (payload.userNotes) existing.userNotes = payload.userNotes;
+        await existing.save();
+        return { record: existing, created: false };
+      }
+
+      const record = await this.requestsRepository.create({
+        hotelId,
+        guestId: booking.guestId,
+        bookingId: booking.id,
+        requestType: payload.requestType,
+        urgency: payload.urgency,
+        status: payload.status,
+        userNotes: payload.userNotes ?? [],
+        externalId: payload.externalId,
+      });
+      return { record, created: true };
+    } catch (err) {
+      if (!isRetry && err instanceof UniqueConstraintError) {
+        return this.upsertByExternalId(hotelId, payload, true);
+      }
+      throw err;
+    }
+  }
+
   async update(id: number, dto: UpdateRequestDto, currentAccount: Account) {
     const where = await this.getWhereForAccount(currentAccount);
     const findWhere = where ? { ...where, id } : { id };
@@ -147,15 +207,16 @@ export class RequestsService {
       throw new NotFoundException();
     }
 
-    // Only hotel staff/owner (or admin) can change request status.
-    if (dto.status !== undefined) {
+    // Only hotel staff/owner (or admin) can change request status or urgency:
+    // a guest who could raise their own urgency would jump the queue.
+    if (dto.status !== undefined || dto.urgency !== undefined) {
       const isStaffOrOwner =
         currentAccount.role === AccountRole.ADMIN ||
         currentAccount.role === AccountRole.HOTEL_OWNER ||
         currentAccount.role === AccountRole.HOTEL_STAFF;
 
       if (!isStaffOrOwner) {
-        throw new ForbiddenException('Only hotel staff or owner can change request status');
+        throw new ForbiddenException(this.requestsConfig.ERROR_STAFF_ONLY_FIELDS);
       }
     }
 
@@ -172,7 +233,7 @@ export class RequestsService {
 
     return {
       success: true,
-      message: 'Request updated',
+      message: this.requestsConfig.MSG_UPDATED,
       data: request,
     };
   }
