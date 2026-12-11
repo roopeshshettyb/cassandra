@@ -1,7 +1,8 @@
-import { admitMessage } from '../limits';
+import { admitMessage, checkMessage } from '../limits';
 import type { ConnectInput, Session } from '../types/config';
 import type { ClientEvents, ServerEvents } from '../types/events';
 import type { Id } from '../types/storage';
+import { openCall, type Call, type Line, type Voice } from '../voice';
 import type { Runtime } from './create-agent';
 import { AgentError } from './errors';
 import { runTurn } from './turn';
@@ -13,11 +14,16 @@ const CHAT_HISTORY_LIMIT = 30;
 type TextEvent = 'message' | 'new_chat' | 'open_chat' | 'get_chat_history';
 // Only agents with chatHistory answer these, so an anonymous client cannot list or open chats.
 const CHAT_HISTORY_EVENTS: ReadonlySet<string> = new Set(['new_chat', 'open_chat', 'get_chat_history']);
+// From ClientEvents, so a voice event added there without a handler fails the build.
+type VoiceEvent = Extract<keyof ClientEvents, `voice_${string}`>;
 
-// One client connection. Client events are handled one at a time in arrival order, up to the moment a message enters
-// its chat's lane, so a later message never overtakes an earlier one. Phase 2 adds the voice_* events beside these.
+// One client connection. Text events are handled one at a time in arrival order, up to the moment a message enters its
+// chat's lane, so a later message never overtakes an earlier one. Voice events are handled the moment they arrive, never
+// queued behind those storage calls, so audio and barge-in keep up with the caller and keep their order.
 export function connect<Ctx>(rt: Runtime<Ctx>, input: ConnectInput<Ctx>): Session {
-	if (rt.limits.maxMessagesPerIp > 0 && !input.ip) throw new Error('numa-ai: connect needs ip while limits.maxMessagesPerIp is on');
+	const { limits } = rt;
+	const perIp = limits.maxMessagesPerIp > 0 || (rt.voice !== null && (limits.maxTurnsPerIp > 0 || limits.maxConcurrentSessionsPerIp > 0));
+	if (perIp && !input.ip) throw new Error('numa-ai: connect needs ip while a per-IP limit is on');
 	const { ctx } = input;
 	let chatId: Id | null = null;
 	// The first message's saveChat, shared by any message sent before it lands, so two quick messages create one chat.
@@ -75,6 +81,8 @@ export function connect<Ctx>(rt: Runtime<Ctx>, input: ConnectInput<Ctx>): Sessio
 			rt.report.error(error, 'storage', chatId, ctx);
 			send('error', { message: rt.messages.setupFailed, code: 'setupFailed' });
 		}
+		// Both voice clients wait for this before their first turn.
+		if (rt.voice) send('voice_ready', { bargeIn: rt.voice.bargeIn });
 	};
 
 	const handlers: Record<TextEvent, (data: unknown) => Promise<void>> = {
@@ -110,16 +118,64 @@ export function connect<Ctx>(rt: Runtime<Ctx>, input: ConnectInput<Ctx>): Sessio
 		},
 	};
 
-	let chain: Promise<void> = open();
+	const opened = open();
+	let chain: Promise<void> = opened;
+
+	let call: Call | null = null;
+	const line: Line<Ctx> = {
+		ctx,
+		ip: input.ip,
+		send,
+		// After open(), so a voice turn never races the chat the client asked to resume.
+		chat: () => opened.then(currentOrNewChat),
+		openedChat: () => opened.then(() => chatId),
+		chatId: () => chatId,
+		titled: () => void sendChatHistory().catch(fail),
+		fail,
+	};
+	const callFor = (voice: Voice<Ctx>) => (call ??= openCall(rt, voice, line));
+	// Parsed here, at the trust boundary. Malformed audio is dropped without an error: it arrives dozens of times a second.
+	const voiceHandlers: Record<VoiceEvent, (voice: Voice<Ctx>, data: unknown) => void> = {
+		voice_start: (voice) => callFor(voice).start(),
+		voice_client_chunk(_, data) {
+			const audio = (data as Partial<ClientEvents['voice_client_chunk']> | undefined)?.audio;
+			if (typeof audio === 'string' && audio !== '') call?.audio(Buffer.from(audio, 'base64'));
+		},
+		// Checked like a text message, then counted as a voice turn.
+		voice_send_text(voice, data) {
+			const checked = checkMessage(limits, (data as Partial<ClientEvents['voice_send_text']> | undefined)?.text, null);
+			if (!checked.ok) return send('error', { code: checked.code, message: rt.messages[checked.code] });
+			callFor(voice).text(checked.message);
+		},
+		voice_interrupt: () => call?.interrupt(),
+		voice_playback_done: () => call?.played(),
+		voice_stop: () => call?.stop(),
+	};
+
 	return {
 		receive(event, data) {
-			if (!(event in handlers) || closed) return;
+			if (closed) return;
+			if (Object.hasOwn(voiceHandlers, event)) {
+				if (!rt.voice) return;
+				try {
+					voiceHandlers[event as VoiceEvent](rt.voice, data);
+				} catch (error) {
+					// A provider that throws as it opens.
+					rt.report.error(error, rt.voice.kind === 'cascade' ? 'stt' : 'realtime', chatId, ctx);
+					send('error', { code: 'voiceFailed', message: rt.messages.voiceFailed });
+				}
+				return;
+			}
+			// Own keys only, so '__proto__' from a client is an unknown event rather than a storage error.
+			if (!Object.hasOwn(handlers, event)) return;
 			if (CHAT_HISTORY_EVENTS.has(event) && !rt.chatHistory) return;
 			chain = chain.then(() => handlers[event as TextEvent](data)).catch(fail);
 		},
 		close() {
-			// A queued or running turn still finishes and saves; nothing more is sent.
+			// A queued or running turn still finishes and saves; nothing more is sent. A call stops its timers and
+			// providers, cuts a reply mid-speech, and gives back its place.
 			closed = true;
+			call?.close();
 		},
 	};
 }

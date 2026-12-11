@@ -1,8 +1,9 @@
 import { admitMessage } from '../limits';
 import { memoryStorage } from '../storage/memory-storage';
 import type { AfterTurnOptions, Agent, AgentConfig, ErrorCode, InvokeInput, InvokeResult, LimitOptions } from '../types/config';
-import type { Awaitable, LlmProvider, Tool, TurnContext } from '../types/llm';
+import type { Awaitable, LlmProvider, PromptContext, Tool } from '../types/llm';
 import type { Storage } from '../types/storage';
+import { resolveVoice, type Voice } from '../voice';
 import { LANGUAGE_SCRIPTS } from './chat';
 import { AgentError, DEFAULT_MESSAGES } from './errors';
 import { createLanes, type Lanes } from './lanes';
@@ -21,7 +22,7 @@ const DEFAULT_SUMMARY_INSTRUCTIONS =
 export interface Runtime<Ctx> {
 	llm: LlmProvider;
 	storage: Storage<Ctx>;
-	prompt(ctx: Ctx, turn: TurnContext): Awaitable<string | string[]>;
+	prompt(ctx: Ctx, turn: PromptContext): Awaitable<string | string[]>;
 	tools(ctx: Ctx): Awaitable<Tool<Ctx>[]>;
 	policy: LoopPolicy;
 	chatHistory: boolean;
@@ -34,6 +35,8 @@ export interface Runtime<Ctx> {
 	eval: { sampleRate: number; taskSampleRate: number; judgeModel: string } | null;
 	lanes: Lanes;
 	report: Reporter<Ctx>;
+	// null for a text-only agent.
+	voice: Voice<Ctx> | null;
 }
 
 export function createAgent<Ctx = unknown>(config: AgentConfig<Ctx>): Agent<Ctx> {
@@ -96,6 +99,7 @@ export function resolveConfig<Ctx>(config: AgentConfig<Ctx>): Runtime<Ctx> {
 		eval: evalOptions || null,
 		lanes: createLanes(),
 		report: createReporter(config),
+		voice: resolveVoice(config),
 	};
 }
 

@@ -28,4 +28,5 @@ export const DEFAULT_MESSAGES: Record<ErrorCode, string> = {
 	maxConcurrentSessionsPerIp: 'You already have a voice call open. Please close it before starting another.',
 	maxSessionSeconds: 'This voice call timed out. Please start a new one.',
 	maxAudioSeconds: 'This voice call has reached its limit.',
+	voiceFailed: 'We could not process that. Please try speaking again.',
 };

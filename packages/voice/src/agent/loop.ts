@@ -1,3 +1,4 @@
+import { estimateTokens } from '../memory';
 import type { UsagePurpose } from '../types/hooks';
 import type { AfterTurnContext, LlmMessage, LlmRequest, Tool, ToolCall, TurnContext } from '../types/llm';
 import type { Id } from '../types/storage';
@@ -18,8 +19,8 @@ export interface LoopPolicy {
 	silenceNudge: string | null;
 }
 
-// Why the loop stopped calling the model. None of them is an error.
-export type EndReason = 'answered' | 'rounds' | 'budget' | 'spoke';
+// Why the loop stopped calling the model. None of them is an error. 'interrupted': the signal aborted.
+export type EndReason = 'answered' | 'rounds' | 'budget' | 'spoke' | 'interrupted';
 
 export interface LoopResult {
 	// Every round's text joined with no separator, exactly as it streamed, nudge included.
@@ -64,12 +65,13 @@ export function nextStep(policy: LoopPolicy, state: { rounds: number; spent: boo
 
 // The reply: model rounds with tools until the model answers or a guard ends the turn, then the nudge if one is set and
 // the turn said nothing. Usage of every call is pushed onto spent as soon as it is known, so the caller can report it
-// even when a later call throws.
+// even when a later call throws. Once signal aborts, the streaming response is dropped with its tool calls, and no
+// further call is made, the nudge included; tools already running finish and are recorded.
 export async function runLoop<Ctx>(
 	rt: Runtime<Ctx>,
-	input: { ctx: Ctx; turn: TurnContext; system: string[]; tools: Tool<Ctx>[]; onText(text: string): void; spent: CallUsage[] },
+	input: { ctx: Ctx; turn: TurnContext; system: string[]; tools: Tool<Ctx>[]; onText(text: string): void; spent: CallUsage[]; signal?: AbortSignal },
 ): Promise<LoopResult> {
-	const { ctx, turn, tools, spent } = input;
+	const { ctx, turn, tools, spent, signal } = input;
 	const messages: LlmMessage[] = [
 		...input.system.map((content) => ({ role: 'system' as const, content })),
 		{ role: 'user', content: turn.message },
@@ -86,7 +88,15 @@ export async function runLoop<Ctx>(
 	let rounds = 0;
 	let end: EndReason;
 	for (;;) {
-		const response = await callModel(rt, { messages, tools: llmTools, temperature: REPLY_TEMPERATURE }, ctx, 'reply', spent, onText);
+		if (signal?.aborted) {
+			end = 'interrupted';
+			break;
+		}
+		const response = await callModel(rt, { messages, tools: llmTools, temperature: REPLY_TEMPERATURE, signal }, ctx, 'reply', spent, onText);
+		if (signal?.aborted) {
+			end = 'interrupted';
+			break;
+		}
 		if (response.toolCalls.length === 0) {
 			end = 'answered';
 			break;
@@ -120,14 +130,15 @@ export async function runLoop<Ctx>(
 			break;
 		}
 	}
-	if (text.trim() === '' && rt.policy.silenceNudge) {
+	if (text.trim() === '' && rt.policy.silenceNudge && end !== 'interrupted') {
 		// Built from this turn's own messages, so the model still has the system prompt and the tool results.
 		await callModel(rt, { messages: [...messages, { role: 'system', content: rt.policy.silenceNudge }], temperature: REPLY_TEMPERATURE }, ctx, 'reply', spent, onText);
 	}
 	return { text, toolCalls: records, end };
 }
 
-// Reads one streamed response to the end, forwarding text as it arrives.
+// Reads one streamed response to the end, forwarding text as it arrives. An aborted request is not an error: the
+// response is what streamed before the abort, whether the provider throws on it or just stops.
 export async function callModel<Ctx>(
 	rt: Runtime<Ctx>,
 	request: LlmRequest,
@@ -137,15 +148,27 @@ export async function callModel<Ctx>(
 	onText?: (text: string) => void,
 ): Promise<ModelResponse> {
 	const response: ModelResponse = { text: '', toolCalls: [] };
-	for await (const event of rt.llm.stream(request, ctx)) {
-		if (event.type === 'text') {
-			response.text += event.text;
-			onText?.(event.text);
-		} else if (event.type === 'tool_call') {
-			response.toolCalls.push(event);
-		} else {
-			spent.push({ purpose, model: request.model ?? rt.llm.model, inputTokens: event.inputTokens, outputTokens: event.outputTokens });
+	const model = request.model ?? rt.llm.model;
+	const counted = spent.length;
+	try {
+		for await (const event of rt.llm.stream(request, ctx)) {
+			if (request.signal?.aborted) break;
+			if (event.type === 'text') {
+				response.text += event.text;
+				onText?.(event.text);
+			} else if (event.type === 'tool_call') {
+				response.toolCalls.push(event);
+			} else {
+				spent.push({ purpose, model, inputTokens: event.inputTokens, outputTokens: event.outputTokens });
+			}
 		}
+	} catch (error) {
+		if (!request.signal?.aborted) throw error;
+	}
+	if (request.signal?.aborted && spent.length === counted) {
+		// shortcut: the vendor bills a cancelled stream but sends no usage for it, so this is an estimate at four characters
+		// per token; switch to the vendor's own count if one ever arrives after an abort.
+		spent.push({ purpose, model, inputTokens: estimateTokens(request.messages.map((m) => m.content).join('\n')), outputTokens: estimateTokens(response.text) });
 	}
 	return response;
 }

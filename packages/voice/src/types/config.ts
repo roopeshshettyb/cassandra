@@ -1,6 +1,6 @@
 import type { ServerEvents } from './events';
 import type { Hooks } from './hooks';
-import type { AfterTurnContext, Awaitable, LlmMessage, LlmProvider, Tool, ToolCall, TurnContext } from './llm';
+import type { AfterTurnContext, Awaitable, LlmMessage, LlmProvider, PromptContext, Tool, ToolCall } from './llm';
 import type { RealtimeProvider, SttProvider, TtsProvider } from './speech';
 import type { Id, Storage } from './storage';
 
@@ -56,7 +56,8 @@ export interface LimitOptions {
 export type LimitName = Exclude<keyof LimitOptions, 'ipWindowMinutes'>;
 
 // Every error a client can be sent. The error event carries the code, and messages[code] (or the default) as its text.
-export type ErrorCode = LimitName | 'messageRequired' | 'messageFailed' | 'chatNotFound' | 'setupFailed' | 'unauthorized';
+// voiceFailed: the STT or speech-to-speech session cannot hear the caller; voice_start opens a new one.
+export type ErrorCode = LimitName | 'messageRequired' | 'messageFailed' | 'chatNotFound' | 'setupFailed' | 'unauthorized' | 'voiceFailed';
 
 // One extra LLM pass after the reply has gone out. The next turn on the chat waits for it.
 // Rules: one call at temperature 0; the tools it asks for run one after another in order; their results are not sent
@@ -102,8 +103,9 @@ export interface AgentConfig<Ctx = unknown> extends Hooks<Ctx> {
 	auth?(handshake: Handshake): Awaitable<Ctx | null>;
 	// A string is the system prompt, and the agent adds the summary and recent messages after it as a second system
 	// message. An array is every system message, in order, and the agent adds nothing: the app places memory itself.
-	// Either way the agent appends the caller's message as the user message.
-	prompt: string | ((ctx: Ctx, turn: TurnContext) => Awaitable<string | string[]>);
+	// Either way the agent appends the caller's message as the user message. With realtime, prompt runs once per call, as
+	// the vendor's instructions (an array joined with blank lines), and turn.message is ''.
+	prompt: string | ((ctx: Ctx, turn: PromptContext) => Awaitable<string | string[]>);
 	// A function is called on every turn, so tools can depend on who is asking.
 	tools?: PerSession<Ctx, Tool<Ctx>[]>;
 	// Tool rounds one turn may take. After the last one the turn ends without another model call. Default 8.
