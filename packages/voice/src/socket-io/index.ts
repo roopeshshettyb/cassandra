@@ -1,4 +1,4 @@
-import { DEFAULT_MESSAGES } from '../agent/errors';
+import { DEFAULT_MESSAGES } from '../constants/agent';
 import { reportError } from '../agent/report';
 import type { Agent, Handshake, Session } from '../types/config';
 import type { Awaitable } from '../types/llm';

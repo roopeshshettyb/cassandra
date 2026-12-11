@@ -1,3 +1,4 @@
+import { OPENROUTER_DEFAULTS } from '../constants/agent';
 import type { Awaitable, LlmEvent, LlmMessage, LlmProvider, LlmRequest } from '../types/llm';
 
 export interface OpenRouterOptions<Ctx = unknown> {
@@ -24,11 +25,11 @@ interface BodyDefaults {
 export function openRouter<Ctx = unknown>(options: OpenRouterOptions<Ctx>): LlmProvider {
 	if (!options.apiKey) throw new Error('openRouter needs an apiKey');
 	const defaults: BodyDefaults = {
-		model: options.model ?? 'google/gemini-3.1-flash-lite',
-		routing: options.routing === undefined ? { sort: 'latency' } : options.routing,
-		maxOutputTokens: options.maxOutputTokens ?? 1000,
+		model: options.model ?? OPENROUTER_DEFAULTS.model,
+		routing: options.routing === undefined ? OPENROUTER_DEFAULTS.routing : options.routing,
+		maxOutputTokens: options.maxOutputTokens ?? OPENROUTER_DEFAULTS.maxOutputTokens,
 	};
-	const url = `${(options.baseUrl ?? 'https://openrouter.ai/api/v1').replace(/\/+$/, '')}/chat/completions`;
+	const url = `${(options.baseUrl ?? OPENROUTER_DEFAULTS.baseUrl).replace(/\/+$/, '')}/chat/completions`;
 	return {
 		model: defaults.model,
 		async *stream(request, ctx) {
