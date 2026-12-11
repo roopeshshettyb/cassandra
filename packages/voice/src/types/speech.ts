@@ -52,10 +52,10 @@ export interface SttHandlers {
 	onSpeechStart?(): void;
 	/**
 	 * The session cannot hear the caller: refused or never set up, dropped, or out of reconnects.
-	 * After onError the session takes no more audio. Vendor errors it survives also come here.
+	 * After onError the session takes no more audio.
 	 */
 	onError?(error: Error): void;
-	/** A callback above threw. */
+	/** A callback above threw, or a vendor error the session survives. */
 	onWarning?(error: Error): void;
 	/** Once, on close, for the audio written to the session. */
 	onUsage?(usage: SpeechUsage): void;

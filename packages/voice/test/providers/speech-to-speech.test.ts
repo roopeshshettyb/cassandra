@@ -231,6 +231,32 @@ test('deepgramAgent ends the call with onError when Deepgram refuses the setting
 	expect(log.closed).toBe(1);
 });
 
+test.each([
+	['openaiRealtime', () => openaiRealtime({ apiKey: 'k', url }), 'session.update', { type: 'session.updated' }, 'OpenAI Realtime connection dropped'],
+	['deepgramAgent', () => deepgramAgent({ apiKey: 'k', url }), 'Settings', { type: 'SettingsApplied' }, 'Deepgram Voice Agent connection dropped'],
+] as const)('%s reports onError when the vendor drops a ready session, and nothing when close() ends it', async (_, make, setup, accepted, message) => {
+	const dropped = recorder();
+	make().open(dropped.options);
+	let ws = await vendor;
+	await nextJson(ws, setup);
+	ws.send(JSON.stringify(accepted));
+	await tick();
+	ws.close();
+	await tick();
+	expect([dropped.log.ready, dropped.log.errors, dropped.log.closed]).toEqual([1, [message], 1]);
+
+	vendor = new Promise((r) => server.once('connection', r));
+	const ended = recorder();
+	const session = make().open(ended.options);
+	ws = await vendor;
+	await nextJson(ws, setup);
+	ws.send(JSON.stringify(accepted));
+	await tick();
+	session.close();
+	await tick();
+	expect([ended.log.errors, ended.log.closed]).toEqual([[], 1]);
+});
+
 test('openaiStt opens a GA transcription session, holds audio until it is ready and reports transcripts', async () => {
 	const heard: [string, boolean][] = [];
 	const events: string[] = [];
@@ -240,6 +266,7 @@ test('openaiStt opens a GA transcription session, holds audio until it is ready 
 			onEndOfSpeech: () => events.push('end'),
 			onSpeechStart: () => events.push('start'),
 			onError: (e) => events.push(`error: ${e.message}`),
+			onWarning: (e) => events.push(`warning: ${e.message}`),
 		},
 		{ language: 'hi', utteranceEndMs: 1200, keyterms: ['Taj'] },
 	);
@@ -268,7 +295,8 @@ test('openaiStt opens a GA transcription session, holds audio until it is ready 
 	ws.send(JSON.stringify({ type: 'error', error: { message: 'bad audio' } }));
 	await tick();
 	expect(heard).toEqual([['book a', false], ['Book a room.', true]]);
-	expect(events).toEqual(['start', 'end', 'error: bad audio']);
+	// A vendor error the session survives is a warning: onError would end the call.
+	expect(events).toEqual(['start', 'end', 'warning: bad audio']);
 	session.close();
 });
 
