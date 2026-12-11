@@ -163,7 +163,7 @@ export function sarvamStt(config: SarvamSttConfig): SttProvider {
 						if (/subscription_key|unauthori[sz]ed|forbidden/i.test(String(message?.code))) {
 							stop();
 							h.onError?.(error);
-						} else h.onError?.(error);
+						} else h.onWarning?.(error);
 						return;
 					}
 					heardBack = true;
@@ -173,7 +173,8 @@ export function sarvamStt(config: SarvamSttConfig): SttProvider {
 					else if (message?.event === 'vad.speech_start') h.onSpeechStart?.();
 					else if (message?.event === 'vad.speech_end') h.onEndOfSpeech();
 				});
-				socket.on('error', (err) => !stopped && h.onError?.(asError(err)));
+				// The close that follows retries, or gives up with onError once out of reconnects.
+				socket.on('error', (err) => !stopped && h.onWarning?.(asError(err)));
 			};
 			connect();
 

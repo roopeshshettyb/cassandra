@@ -87,7 +87,7 @@ export function deepgramStt(config: DeepgramSttConfig): SttProvider {
 					try {
 						live.send(data);
 					} catch (e) {
-						h.onError?.(asError(e));
+						h.onWarning?.(asError(e));
 					}
 				},
 				end() {

@@ -255,8 +255,8 @@ export function openaiRealtime(config: OpenaiRealtimeConfig): RealtimeProvider {
 			});
 			ws.on('error', (err) => fail(asError(err)));
 			ws.on('close', () => {
-				// Closed by OpenAI before it ever took the settings: the caller would otherwise wait in silence.
-				if (!ended && !configured && !failed) h.onError?.(new Error('OpenAI Realtime closed before the session was ready'));
+				// Closed by OpenAI, not by close(): the caller would otherwise wait in silence.
+				if (!ended && !failed) h.onError?.(new Error(configured ? 'OpenAI Realtime connection dropped' : 'OpenAI Realtime closed before the session was ready'));
 				ended = true;
 				pending = [];
 				clearTimeout(setupTimer);
