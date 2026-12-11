@@ -1,7 +1,7 @@
 import { admitMessage } from '../limits';
 import { memoryStorage } from '../storage/memory-storage';
 import type { AfterTurnOptions, Agent, AgentConfig, ErrorCode, InvokeInput, InvokeResult, LimitOptions } from '../types/config';
-import type { Awaitable, LlmProvider, Tool, TurnContext } from '../types/llm';
+import type { Awaitable, LlmProvider, PromptContext, Tool } from '../types/llm';
 import type { Storage } from '../types/storage';
 import { LANGUAGE_SCRIPTS } from './chat';
 import { AgentError, DEFAULT_MESSAGES } from './errors';
@@ -21,7 +21,7 @@ const DEFAULT_SUMMARY_INSTRUCTIONS =
 export interface Runtime<Ctx> {
 	llm: LlmProvider;
 	storage: Storage<Ctx>;
-	prompt(ctx: Ctx, turn: TurnContext): Awaitable<string | string[]>;
+	prompt(ctx: Ctx, turn: PromptContext): Awaitable<string | string[]>;
 	tools(ctx: Ctx): Awaitable<Tool<Ctx>[]>;
 	policy: LoopPolicy;
 	chatHistory: boolean;

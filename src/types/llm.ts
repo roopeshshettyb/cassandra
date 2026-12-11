@@ -29,6 +29,11 @@ export interface TurnContext {
 	language: string | null;
 }
 
+// What prompt reads. For every turn it is that turn's TurnContext. The one exception is a speech-to-speech call's
+// instructions, built once when the call opens: message is '', messageId is null, and chatId is null too when the caller
+// has no chat yet.
+export type PromptContext = Omit<TurnContext, 'chatId' | 'messageId'> & { chatId: Id | null; messageId: Id | null };
+
 export interface AfterTurnContext extends TurnContext {
 	// The reply exactly as it streamed to the client.
 	reply: string;
