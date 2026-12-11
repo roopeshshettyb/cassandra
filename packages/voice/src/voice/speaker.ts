@@ -2,7 +2,7 @@
 // into sentences and spoken in order on the call's TTS session, all of it stopped at once by cut(). Also the cache of
 // phrase audio (greeting, fillers).
 import type { Runtime } from '../agent/create-agent';
-import { SPEECH_CACHE_PREFIX } from '../constants/voice';
+import { SPEECH_CACHE_NO_LANGUAGE, SPEECH_CACHE_PREFIX } from '../constants/voice';
 import type { Pcm, TtsSession } from '../types/speech';
 import type { CascadeVoice, Send } from '.';
 
@@ -102,7 +102,7 @@ export function openSpeech(input: {
 	return speech;
 }
 
-export const speechKey = (language: string | null, phrase: string) => `${SPEECH_CACHE_PREFIX}${language ?? 'auto'}:${phrase}`;
+export const speechKey = (language: string | null, phrase: string) => `${SPEECH_CACHE_PREFIX}${language ?? SPEECH_CACHE_NO_LANGUAGE}:${phrase}`;
 
 // null when missing, or when the read fails: phrase audio is never worth failing a turn.
 export async function readSpeech<Ctx>(rt: Runtime<Ctx>, key: string, ctx: Ctx): Promise<Pcm | null> {
