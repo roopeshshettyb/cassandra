@@ -6,13 +6,36 @@ Each vendor has its own import path, so an app loads only the vendors it uses. `
 
 | Import | Exports |
 | --- | --- |
-| `numa-ai` | the types |
+| `numa-ai` | `createAgent`, `tool`, `memoryStorage` and the types |
 | `numa-ai/deepgram` | `deepgramStt`, `deepgramAgent` |
 | `numa-ai/openai` | `openaiStt`, `openaiTts`, `openaiRealtime` |
 | `numa-ai/sarvam` | `sarvamStt`, `sarvamTts` |
 | `numa-ai/elevenlabs` | `elevenlabsTts` |
 | `numa-ai/lightning` | `lightningTts` |
 | `numa-ai/huggingface` | `huggingfaceTts` |
+
+## Voice calls through the agent
+
+Give `createAgent` a speech to text and a text to speech for a cascade, or one speech-to-speech provider. Leave all three out for a text-only agent. Voice then works on the same `connect()` session (or `attachSocketIo` namespace) and in the same chat as text.
+
+```ts
+const agent = createAgent({
+	llm, prompt, tools, storage,
+	stt: sarvamStt({ apiKey }), tts: sarvamTts({ apiKey }), // or realtime: openaiRealtime({ apiKey })
+	greeting: 'Hello, how can I help with your booking?', // cascade only: spoken once on an empty chat, never saved
+	fillers: {}, // cascade only: phrases played while the model thinks; omitted, the reservation line's are used
+	limits: { maxTurnsPerSession: 30, maxAudioSeconds: 600, maxSessionSeconds: 900 },
+	onUsage: (usage) => {}, // llm, stt, tts and realtime spend
+	onTurnEnd: (turn) => {}, // cascade latency: final transcript, first token, first audio
+});
+```
+
+Client events: `voice_start`, `voice_client_chunk { audio }` (base64 PCM), `voice_send_text { text }`, `voice_interrupt`, `voice_playback_done`, `voice_stop`. The server answers with `voice_ready { bargeIn }`, `voice_user_chunk`, `voice_turn_end`, `voice_user_message`, `voice_text_chunk`, `voice_audio_chunk`, `voice_audio_end`, `voice_text_end { text, toolCalls }`, `voice_interrupted`, `voice_call_ended` and `voice_closed`.
+
+- Every voice turn is a normal turn: it saves both messages, runs the tools with a `TurnContext`, and runs `afterTurn`, the title and the summary.
+- In a cascade, turn-taking follows the reservation line. Change it with `turn` (waits and word lists) and `bargeIn` (rms, frames and pre-roll that the client applies). When the caller talks over the agent, the reply is saved as far as it streamed.
+- With `realtime`, `prompt` runs once per call as the vendor's instructions, with `turn.message` set to `''`.
+- A voice limit ends the call: the client gets `error { code }` and then `voice_call_ended`. Text still works afterwards.
 
 ## Speech to text
 
