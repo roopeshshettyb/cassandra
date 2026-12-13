@@ -19,6 +19,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      # The backend links to packages/voice, so its dist must exist before the backend builds.
+      - name: Build packages/voice
+        working-directory: packages/voice
+        run: npm install && npm run build
       # install, not ci: this repo deliberately does not commit a lockfile.
       - name: Install dependencies
         working-directory: backend

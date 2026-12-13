@@ -93,6 +93,11 @@ export class MessagesService {
     });
   }
 
+  /** Replaces a message's tool calls with the full list, as the note-taker appends its own to the reply's. */
+  async updateToolCalls(messageId: number, toolCalls: ToolCallRecord[] | null): Promise<void> {
+    await this.messageRepository.update({ toolCalls }, { where: { id: messageId } });
+  }
+
   async countByChatId(chatId: number): Promise<number> {
     return this.messageRepository.count({ where: { chatId } });
   }

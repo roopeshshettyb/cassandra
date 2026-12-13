@@ -912,7 +912,6 @@ Answer ONLY with the exact matching name from the list, or "NEW" if none match.`
         MAX_MESSAGES_PER_SESSION: parseInt(this.configService.get('RESERVATION_MAX_MESSAGES_PER_SESSION') || '0', 10),
         MAX_MESSAGES_PER_IP_PER_WINDOW: parseInt(this.configService.get('RESERVATION_MAX_MESSAGES_PER_IP') || '0', 10),
         IP_WINDOW_MINUTES: 60,
-        IP_RATE_LIMIT_CACHE_KEY_PREFIX: 'reservation_ip_messages_',
         MAX_MESSAGE_LENGTH: 1000,
         /** What a reconnecting caller is shown, and what the agent hears of the call on every turn. */
         HISTORY_MESSAGE_LIMIT: 50,

@@ -85,6 +85,11 @@ export class LlmEvalService {
     await this.evalRepository.bulkCreate(rows as LlmEval[]);
   }
 
+  // A verdict reached elsewhere, such as the numa-ai agent's own judge, whose spend is recorded through its usage hook.
+  async saveVerdict(row: { chatId: number | null; messageId: number | null; dimension: EvalDimension; passed: boolean; reasoning: string; judgeModel: string }): Promise<void> {
+    await this.evalRepository.create(row as LlmEval);
+  }
+
   // Shared guard: evals are observability, never a failure path for the caller.
   // The whole body (config gate included) runs inside the catch, so the returned
   // promise can never reject — call sites fire-and-forget without their own catch.
