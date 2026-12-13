@@ -19,6 +19,11 @@ jobs:
         with:
           node-version: 20
 
+      # The backend links to packages/voice, so its dist must exist before the backend builds.
+      - name: Build packages/voice
+        working-directory: packages/voice
+        run: npm install && npm run build
+
       - name: Install dependencies
         working-directory: backend
         run: npm install

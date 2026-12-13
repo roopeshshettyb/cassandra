@@ -83,7 +83,7 @@ export class ReservationService {
     return `${payload}${cfg.SESSION_TOKEN_SEPARATOR}${signature}`;
   }
 
-  private issueSessionToken(chatId: number): string {
+  issueSessionToken(chatId: number): string {
     const cfg = this.constantsService.private.RESERVATION;
     const expiresAt = Date.now() + cfg.SESSION_TOKEN_TTL_HOURS * 60 * 60 * 1000;
     return this.signSessionToken(chatId, expiresAt);
@@ -165,6 +165,32 @@ export class ReservationService {
    * socket is built, before any chat exists, so only auth survives a reconnect.
    */
   async connect(client: any): Promise<ReservationSessionResult | null> {
+    const result = await this.open(client);
+    if (!result) {
+      return null;
+    }
+    // Held until there is a chat to attach it to. A visitor who only looks at
+    // the page never causes a write.
+    client.reservationContext = { hotelId: result.hotel.id, publicHotel: result.publicHotel };
+    if (result.chat) {
+      client.session = this.buildSession(client, result.chat);
+    }
+    client.emit('ready', {
+      chatId: result.chat ? result.chat.id : null,
+      sessionToken: result.sessionToken,
+      hotel: result.publicHotel,
+      messages: result.messages,
+      languageCode: result.chat ? result.chat.languageCode : null,
+    });
+    return result;
+  }
+
+  /**
+   * The hotel a reservation socket asks for and the chat its token resumes,
+   * without answering. Returns null when the connection was refused — the
+   * client has already been told why and disconnected.
+   */
+  async open(client: any): Promise<ReservationSessionResult | null> {
     const strings = this.constantsService.public;
     const query: any = client.handshake?.query ?? {};
     const auth: any = client.handshake?.auth ?? {};
@@ -178,21 +204,7 @@ export class ReservationService {
 
     try {
       const token = query.sessionToken ?? auth.sessionToken ?? null;
-      const result = await this.startSession(hotelId, token ? String(token) : null);
-      // Held until there is a chat to attach it to. A visitor who only looks at
-      // the page never causes a write.
-      client.reservationContext = { hotelId, publicHotel: result.publicHotel };
-      if (result.chat) {
-        client.session = this.buildSession(client, result.chat);
-      }
-      client.emit('ready', {
-        chatId: result.chat ? result.chat.id : null,
-        sessionToken: result.sessionToken,
-        hotel: result.publicHotel,
-        messages: result.messages,
-        languageCode: result.chat ? result.chat.languageCode : null,
-      });
-      return result;
+      return await this.startSession(hotelId, token ? String(token) : null);
     } catch (err: any) {
       const notFound = err?.status === 404 || err?.statusCode === 404;
       // Logged, because the caller only ever sees "we could not start the chat";
@@ -434,14 +446,5 @@ export class ReservationService {
     } else {
       this.cacheService.delete(key);
     }
-  }
-
-  /**
-   * Per-IP message budget across connections, so reconnecting does not hand a
-   * visitor a fresh allowance on the one LLM surface that needs no login.
-   */
-  isWithinIpRateLimit(ip: string): boolean {
-    const cfg = this.constantsService.private.RESERVATION;
-    return this.takeFromAllowance(cfg.IP_RATE_LIMIT_CACHE_KEY_PREFIX + ip, cfg.MAX_MESSAGES_PER_IP_PER_WINDOW);
   }
 }

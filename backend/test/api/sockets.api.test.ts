@@ -1,5 +1,5 @@
 /**
- * Socket.IO namespaces: /notifications, /chat and /voice. Covers who may connect and
+ * Socket.IO namespaces: /notifications, /chat, /voice and /reservation. Covers who may connect and
  * what each refuses; nothing here sends a chat message, so no model is called.
  *
  * Same setup as api.test.ts: talks to the backend running on BACKEND_PORT.
@@ -15,6 +15,11 @@ import { AccountsService } from '../../src/accounts/accounts.service';
 import { HotelsService } from '../../src/hotels/hotels.service';
 import { AccountRole } from '../../src/accounts/accounts.model';
 import { Chat } from '../../src/chat/chat.model';
+import { ConstantsService } from '../../src/common/constants/constants.service';
+import { ReservationService } from '../../src/reservation/reservation.service';
+import { MessagesService } from '../../src/messages/messages.service';
+import { ChatService } from '../../src/chat/chat.service';
+import { MessageRole } from '../../src/messages/message.model';
 
 const TAG = `stest_${Date.now()}`;
 const email = (who: string) => `${TAG}_${who}@cassandratest.local`;
@@ -23,6 +28,7 @@ let moduleRef: TestingModule;
 let baseUrl: string;
 let admin: Session, guest: Session, stranger: Session;
 let hotelId = 0,
+  otherHotelId = 0,
   bookingId = 0,
   futureBookingId = 0;
 const sockets: Socket[] = [];
@@ -53,6 +59,7 @@ beforeAll(async () => {
   guest = await signIn(moduleRef, baseUrl, email('guest'), AccountRole.GUEST);
   stranger = await signIn(moduleRef, baseUrl, email('stranger'), AccountRole.GUEST);
   hotelId = (await http.post('/hotels', { name: `Socket Hotel ${TAG}`, address: '1 Socket St' }, admin.token)).data.id;
+  otherHotelId = (await http.post('/hotels', { name: `Other Hotel ${TAG}`, address: '2 Socket St' }, admin.token)).data.id;
   // Started yesterday, so the stay window is open whatever the time of day.
   bookingId = (await http.post('/bookings', { hotelId, startDate: day(-1), endDate: day(7), guestEmail: guest.email, roomNumber: '1' }, admin.token)).data.data.id;
   futureBookingId = (await http.post('/bookings', { hotelId, startDate: day(30), endDate: day(32), guestEmail: guest.email, roomNumber: '2' }, admin.token)).data.data.id;
@@ -65,10 +72,12 @@ afterEach(() => {
 afterAll(async () => {
   // Removes the booking and the chats opened on it.
   const adminAccount: any = { role: AccountRole.ADMIN };
-  await moduleRef
-    .get(HotelsService)
-    .deleteHotel(hotelId, adminAccount, true)
-    .catch(() => {});
+  for (const id of [hotelId, otherHotelId]) {
+    await moduleRef
+      .get(HotelsService)
+      .deleteHotel(id, adminAccount, true)
+      .catch(() => {});
+  }
   // A socket with no booking opens a general chat, which outlives the hotel; it must go before its account.
   await Chat.destroy({ where: { accountId: [guest.id, stranger.id] }, force: true });
   await moduleRef.get(AccountsService).delete({ email: ['admin', 'guest', 'stranger'].map(email) }, true);
@@ -169,5 +178,52 @@ describe('/voice', () => {
     const disconnected = next(socket, 'disconnect');
     await expect(next(socket, 'error')).resolves.toMatchObject({ code: 'UNAUTHORIZED' });
     await disconnected;
+  });
+});
+
+describe('/reservation', () => {
+  const strings = () => moduleRef.get(ConstantsService).public;
+  // ReservationModule is outside the test module; creating a chat needs only these two.
+  const reservations = () => new ReservationService(moduleRef.get(ChatService), null, null, null, moduleRef.get(ConstantsService), null);
+
+  it.each([
+    ['no hotel', {}, 'ERROR_RESERVATION_HOTEL_REQUIRED'],
+    ['a malformed hotel id', { hotelId: '1abc' }, 'ERROR_RESERVATION_HOTEL_REQUIRED'],
+    ['an unknown hotel', { hotelId: 999999999 }, 'ERROR_RESERVATION_HOTEL_NOT_FOUND'],
+  ])('refuses %s with the text the page matches, and disconnects', async (_name, query, key) => {
+    const socket = connect('reservation', query);
+    const disconnected = next(socket, 'disconnect');
+    await expect(next(socket, 'error')).resolves.toEqual({ message: strings()[key] });
+    await disconnected;
+  });
+
+  it('is ready with the public hotel and no chat until something is said', async () => {
+    const ready = await next(connect('reservation', { hotelId }), 'ready');
+    expect(ready).toEqual({ chatId: null, messages: [], languageCode: null, sessionToken: null, hotel: expect.objectContaining({ id: hotelId, name: `Socket Hotel ${TAG}` }) });
+    expect(ready.hotel).not.toHaveProperty('llmInstructions');
+  });
+
+  it('resumes the chat its token names with a fresh token, only at that hotel', async () => {
+    const { chat, sessionToken } = await reservations().createChat(hotelId);
+    await moduleRef.get(MessagesService).create(chat.id, MessageRole.USER, 'Hello');
+    const ready = await next(connect('reservation', { hotelId, sessionToken }), 'ready');
+    expect(ready).toMatchObject({ chatId: chat.id, sessionToken: expect.any(String), messages: [expect.objectContaining({ role: 'user', content: 'Hello', createdAt: expect.any(String) })] });
+    await expect(next(connect('reservation', { hotelId: otherHotelId, sessionToken }), 'ready')).resolves.toMatchObject({ chatId: null, sessionToken: null });
+  });
+
+  it('ignores a forged token', async () => {
+    const { chat } = await reservations().createChat(hotelId);
+    const forged = `${chat.id}.${Date.now() + 3600000}.${'0'.repeat(64)}`;
+    await expect(next(connect('reservation', { hotelId, sessionToken: forged }), 'ready')).resolves.toMatchObject({ chatId: null, sessionToken: null });
+  });
+
+  it.each([
+    ['an empty message', () => '  ', 'ERROR_RESERVATION_MESSAGE_REQUIRED'],
+    ['a message over the length limit', () => 'x'.repeat(moduleRef.get(ConstantsService).private.RESERVATION.MAX_MESSAGE_LENGTH + 1), 'ERROR_RESERVATION_MESSAGE_TOO_LONG'],
+  ])('refuses %s', async (_name, content, key) => {
+    const socket = connect('reservation', { hotelId });
+    await next(socket, 'ready');
+    socket.emit('message', { content: content() });
+    await expect(next(socket, 'error')).resolves.toMatchObject({ message: strings()[key] });
   });
 });
